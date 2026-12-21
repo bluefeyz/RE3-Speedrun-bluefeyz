@@ -5,8 +5,8 @@ Speedrun edition of Resident Evil 3 (1999): built-in IGT timer with splits, run 
 This repository only contains the mod files. You need your own copy of the game.
 
 ## Requirements
-- Resident Evil 3 PC, Japanese SourceNext executable (`BIOHAZARD(R) 3 PC.exe`)
-- Classic REbirth for RE3 **1.0.3.0** (`ddraw.dll`) installed in the same folder
+- Resident Evil 3 PC, **Simplified Chinese** version (its text displays faster, which matters in a speedrun). Any folder name or exe name works: the installer finds the right exe.
+- Classic REbirth for RE3 **1.0.3**: download it from classicrebirth.com and leave the zip (`re3cr-....zip`) in your Downloads folder. The installer takes `ddraw.dll` from it (REbirth is not redistributed here).
 
 ## Install
 1. Download this repository (green **Code** button > **Download ZIP**) and unzip it.
@@ -17,6 +17,7 @@ This repository only contains the mod files. You need your own copy of the game.
 The installer only changes what the mod needs:
 - patches your own `ddraw.dll` (the original is saved in `_backup_speedrun`)
 - adds `_hd_outils\timer`
+- creates `config.ini` if the folder has none
 - sets REbirth to start the game directly (`config.ini`, original saved too)
 - creates `BIOHAZARD (R) 3 Speedrun.exe` next to the original exe
 
@@ -34,11 +35,16 @@ Run the installer again and click **Check for updates**. It downloads the latest
 | K | Smooth 60 FPS |
 | G | GL Tool (main menu) |
 | L | Run history (main menu): every run, finished or not; N to rename; full-run or section replays |
+| J | Controls (main menu): up to 4 keys per game action, saved in the game's `config.ini`; I imports keys from another RE3 folder |
+| N | Stretch: 16:9 picture (fullscreen) or 16:9 window |
 | H | Help (main menu) |
 | P | HUD editor (positions, sizes, hotkeys) |
 | F9 | Back to menu, timer resets |
 
 Before a run (difficulty / costume screens) you can choose HD, 60 FPS, GL Tool, SRT and Timer. Your choices are saved.
+
+## Your data
+Your runs, PB, keys and settings are created on your own PC when you play (`_hd_outils\timer`, `runs` folder). Nothing of yours is uploaded, and this repository ships none.
 
 ## Uninstall
 Copy `ddraw.dll` and `config.ini` back from `_backup_speedrun`, then delete `_hd_outils` and `BIOHAZARD (R) 3 Speedrun.exe`.

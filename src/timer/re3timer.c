@@ -7,6 +7,7 @@
    Touche T : appui court = afficher/masquer, maintenue 1 s = reset manuel.
    Dessine aussi tout le HUD (vie, boss, FPS, touches) ; touche P : editeur de position/taille (hud_layout.txt). */
 #include <windows.h>
+#include <shlobj.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -113,6 +114,179 @@ static void rec_add(unsigned t) {
     rec[nrec].t = t; rec[nrec].stage = (unsigned char)STAGE; rec[nrec].room = ROOM; rec[nrec].x = (short)PX; rec[nrec].z = (short)PZ; nrec++;
 }
 
+/* enregistrement complet pour la relecture (runs\*.rpl), une trame par image logique du jeu (30/s) :
+   u32 t, u16 touches (0xA61C78), u8 menu (0xA6737D : 3 = inventaire/carte), u8 camera, u8 stage, u8 salle, u8 n,
+   puis n entites (table 0xA621E4, case 0 = Jill) : u8 case, u8 type, u8 anim (+0xC8), u8 image (+0xC9),
+   s16 angle (+0x6E), s16 x, y, z (+0x34/38/3C), s16 PV (+0xCC). En-tete du fichier : "RPL1". */
+static unsigned char *rpl; static int nrpl, caprpl;
+static void rpl_put(const void *d, int n) {
+    if (nrpl + n > caprpl) {
+        int nc = caprpl ? caprpl * 2 : 1 << 20; unsigned char *n2;
+        if (nc > 64 << 20 || !(n2 = (unsigned char *)realloc(rpl, nc))) { caprpl = -1; return; }   /* plus de place : la relecture s'arrete la */
+        rpl = n2; caprpl = nc;
+    }
+    if (caprpl > 0) { memcpy(rpl + nrpl, d, n); nrpl += n; }
+}
+static void rpl_add(unsigned t) {
+    static unsigned last; unsigned char h[11], e[14], n = 0; unsigned **tab = (unsigned **)0xA621E4, **end = *(unsigned ***)0xA6228C; int i;
+    if (caprpl < 0 || (nrpl && t - last < 2)) return;
+    last = t;
+    memcpy(h, &t, 4); memcpy(h + 4, (void *)0xA61C78, 2); h[6] = U8(0xA6737D); h[7] = (unsigned char)CAM; h[8] = (unsigned char)STAGE; h[9] = (unsigned char)ROOM; h[10] = 0;
+    rpl_put(h, 11); if (caprpl < 0) return;
+    for (i = 0; tab + i < end && i < 40; i++) {
+        unsigned char *b = (unsigned char *)tab[i]; short v;
+        if (!b) continue;
+        e[0] = (unsigned char)i; e[1] = b[0x4A]; e[2] = b[0xC8]; e[3] = b[0xC9]; memcpy(e + 4, b + 0x6E, 2);
+        v = (short)*(int *)(b + 0x34); memcpy(e + 6, &v, 2);   /* shortcut: positions gardees sur 16 bits comme le .trk, a elargir si une salle depasse +-32767 */
+        v = (short)*(int *)(b + 0x38); memcpy(e + 8, &v, 2);
+        v = (short)*(int *)(b + 0x3C); memcpy(e + 10, &v, 2);
+        memcpy(e + 12, b + 0xCC, 2);
+        rpl_put(e, 14); if (caprpl < 0) return;
+        n++;
+    }
+    rpl[nrpl - 1 - n * 14] = n;
+}
+
+/* etat de la partie a chaque porte (runs\*.rst) pour relancer une salle a l'identique dans le moteur :
+   le jeu appelle 0x42E700 (depuis 0x42E21B) pour passer une porte ; on s'intercale juste avant.
+   Bloc : "DOOR", u32 t, 16 octets de la fiche de porte ([0xA61CD8] : x, y, z, angle, stage, salle, camera, ?, modele de porte...), u16 hasard (0x51F19C),
+   puis la zone 0xA60000-0xA6FFFF codee en XOR avec la photo precedente : suites (u16 zeros, u16 n, n octets). */
+#define SNAP_A 0xA60000
+#define SNAP_N 0x10000
+static unsigned char *rst, *snap_prev; static int nrst, caprst, rst_on; static unsigned cur_t;
+static void rst_put(const void *d, int n) {
+    if (caprst < 0) return;
+    if (nrst + n > caprst) {
+        int nc = caprst ? caprst * 2 : 1 << 20; unsigned char *n2;
+        while (nc < nrst + n) nc *= 2;
+        if (nc > 96 << 20 || !(n2 = (unsigned char *)realloc(rst, nc))) { caprst = -1; return; }
+        rst = n2; caprst = nc;
+    }
+    memcpy(rst + nrst, d, n); nrst += n;
+}
+static void door_snapshot(void) {
+    static unsigned char x[SNAP_N]; unsigned char hd[26], *cur = (unsigned char *)SNAP_A, *door = *(unsigned char **)0xA61CD8; int i, j;
+    if (!rst_on || caprst < 0) return;
+    if (!snap_prev && !(snap_prev = (unsigned char *)calloc(1, SNAP_N))) return;
+    memcpy(hd, "DOOR", 4); memcpy(hd + 4, &cur_t, 4);
+    if (door) memcpy(hd + 8, door, 16); else memset(hd + 8, 0, 16);
+    memcpy(hd + 24, (void *)0x51F19C, 2);
+    rst_put(hd, 26);
+    for (i = 0; i < SNAP_N; i++) x[i] = cur[i] ^ snap_prev[i];
+    memcpy(snap_prev, cur, SNAP_N);
+    for (i = 0; i < SNAP_N; ) {
+        unsigned short z = 0, n = 0;
+        while (i < SNAP_N && !x[i] && z < 0xFFFF) { i++; z++; }
+        for (j = i; j < SNAP_N && n < 0xFFFF && (x[j] || (j + 1 < SNAP_N && x[j + 1])); j++) n++;
+        rst_put(&z, 2); rst_put(&n, 2); rst_put(x + i, n); i += n;
+    }
+}
+static void side_path(char *out, const char *txt, const char *ext);
+/* ---------- relecture dans le moteur : a une porte, on remet l'etat enregistre et on force la salle, puis on rejoue les touches ---------- */
+static unsigned char rp_snap[SNAP_N], rp_doorrec[16];
+static unsigned *rp_t, rp_t0, rp_tend; static unsigned short *rp_pad; static short (*rp_xz)[2];
+static int rp_n, rp_on, rp_pending, rp_lag, rp_mode = 3;   /* rp_lag : decalage (1/60 s) entre le temps de jeu et la trame lue */
+static unsigned char *rp_rst; static long rp_rstn; static int rp_blk;   /* fichier .rst charge et bloc suivant */
+static unsigned short rp_rng; static FILE *rp_log;
+static unsigned rp_igt(void) { return (STATE & 0x4000) ? TOTAL : CURR - SAVE + TOTAL; }
+static long rp_block(long o) {   /* applique un bloc du .rst a rp_snap ; renvoie la position du bloc suivant, -1 si fini */
+    int i = 0; unsigned short z, n;
+    if (o + 26 > rp_rstn || memcmp(rp_rst + o, "DOOR", 4)) return -1;
+    memcpy(&rp_t0, rp_rst + o + 4, 4); memcpy(rp_doorrec, rp_rst + o + 8, 16); memcpy(&rp_rng, rp_rst + o + 24, 2); o += 26;
+    while (i < SNAP_N) {
+        if (o + 4 > rp_rstn) return -1;
+        memcpy(&z, rp_rst + o, 2); memcpy(&n, rp_rst + o + 2, 2); o += 4; i += z;
+        if (o + n > rp_rstn || i + n > SNAP_N) return -1;
+        while (n--) rp_snap[i++] ^= rp_rst[o++];
+    }
+    return o;
+}
+static long rp_next = 4;   /* position du prochain bloc dans rp_rst */
+static void rp_stop(void) { rp_on = rp_pending = 0; if (rp_log) { fclose(rp_log); rp_log = 0; } }
+static int replay_start(const char *txt, int door) {   /* runs\<txt> : relance la porte numero door (0 = premiere) */
+    char p[MAX_PATH]; FILE *f; long sz; unsigned char *b; long o; int i;
+    rp_stop(); free(rp_rst); rp_rst = 0; free(rp_t); free(rp_pad); free(rp_xz); rp_t = 0; rp_pad = 0; rp_xz = 0; rp_n = 0;
+    side_path(p, txt, ".rst");
+    if (!(f = fopen(p, "rb"))) return 0;
+    fseek(f, 0, SEEK_END); rp_rstn = ftell(f); fseek(f, 0, SEEK_SET);
+    if (!(rp_rst = (unsigned char *)malloc(rp_rstn)) || fread(rp_rst, 1, rp_rstn, f) != (size_t)rp_rstn || rp_rstn < 4 || memcmp(rp_rst, "RST2", 4)) { fclose(f); return 0; }   /* RST1 (fiche de porte trop courte) : pas relisible */
+    fclose(f);
+    memset(rp_snap, 0, SNAP_N); o = 4;
+    for (i = 0; i <= door; i++) { rp_next = o; if ((o = rp_block(o)) < 0) return 0; }
+    rp_next = o; rp_blk = door + 1;
+    side_path(p, txt, ".rpl");
+    if (!(f = fopen(p, "rb"))) return 0;
+    fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
+    b = (unsigned char *)malloc(sz);
+    if (!b || fread(b, 1, sz, f) != (size_t)sz || sz < 4 || memcmp(b, "RPL1", 4)) { fclose(f); free(b); return 0; }
+    fclose(f);
+    rp_t = (unsigned *)malloc(sz / 11 * 4); rp_pad = (unsigned short *)malloc(sz / 11 * 2); rp_xz = (short (*)[2])malloc(sz / 11 * 4);
+    for (o = 4; rp_t && rp_pad && rp_xz && o + 11 <= sz; ) {
+        unsigned char ne = b[o + 10];
+        memcpy(&rp_t[rp_n], b + o, 4); memcpy(&rp_pad[rp_n], b + o + 4, 2); rp_xz[rp_n][0] = rp_xz[rp_n][1] = 0;
+        if (ne && b[o + 11] == 0) { memcpy(&rp_xz[rp_n][0], b + o + 11 + 6, 2); memcpy(&rp_xz[rp_n][1], b + o + 11 + 10, 2); }
+        rp_n++; o += 11 + ne * 14;
+    }
+    free(b);
+    rp_tend = rp_n ? rp_t[rp_n - 1] : 0;
+    /* demande de porte, comme le fait le jeu (0x45F290) : la salle se charge a l'image suivante */
+    U8(0xA5DBC0) = 1; *(unsigned char **)0xA61CD8 = rp_doorrec; U32(0xA61FF0) |= 0xFF000000;
+    rp_pending = 1;
+    path(p, "replay_log.txt"); rp_log = fopen(p, "w"); if (rp_log) setvbuf(rp_log, 0, _IONBF, 0);
+    return 1;
+}
+static int rp_door_hook(void) {   /* appele a chaque porte : en relecture, remet l'etat de la porte suivante enregistree */
+    unsigned t;
+    if (!rp_pending && !rp_on) return 0;
+    if (!rp_pending) { if ((rp_next = rp_block(rp_next)) < 0) { rp_stop(); return 0; } rp_blk++; }   /* porte suivante de la run */
+    if (rp_mode & 1) memcpy((void *)0xA67178, rp_snap + (0xA67178 - SNAP_A), 0x908);   /* bloc de sauvegarde (meme copie que le chargement d'une partie, 0x4507C3) */
+    if (rp_mode & 2) memcpy((void *)0xA620E0, rp_snap + (0xA620E0 - SNAP_A), 2);       /* PV de Jill */
+    memcpy((void *)0x51F19C, &rp_rng, 2);
+    t = rp_t0; SAVE = CURR + TOTAL - t;   /* temps de jeu remis a celui de l'enregistrement */
+    *(unsigned char **)0xA61CD8 = rp_doorrec;
+    rp_pending = 0; rp_on = 1;
+    if (rp_log) fprintf(rp_log, "DOOR %d t=%u room=%u stage=%u\n", rp_blk, t, rp_doorrec[9], rp_doorrec[8] % 9);
+    return 1;
+}
+static unsigned __cdecl rp_padval(void) {   /* touches de la trame enregistree pour le temps de jeu actuel */
+    unsigned igt = rp_igt() + rp_lag; int lo = 0, hi = rp_n - 1, m;
+    if (!rp_n) return 0;
+    if (igt > rp_tend) { rp_stop(); return 0; }
+    while (lo < hi) { m = (lo + hi + 1) / 2; if (rp_t[m] <= igt) lo = m; else hi = m - 1; }
+    if (rp_log) fprintf(rp_log, "%u %u %04X jill %d %d rec %d %d\n", igt - rp_lag, rp_t[lo], rp_pad[lo], *(int *)0xA62048, *(int *)0xA62050, rp_xz[lo][0], rp_xz[lo][1]);
+    return rp_pad[lo];
+}
+__declspec(naked) static void pad_stub(void) {   /* remplace "not eax / and eax,0xFFFF" en 0x42F1FD (lecture de la manette) */
+    __asm {
+        not eax
+        and eax, 0xFFFF
+        cmp rp_on, 0
+        je done
+        push ecx
+        push edx
+        call rp_padval
+        pop edx
+        pop ecx
+    done:
+        ret
+    }
+}
+static void pad_hook_install(void) {
+    static const unsigned char want[7] = { 0xF7, 0xD0, 0x25, 0xFF, 0xFF, 0x00, 0x00 };
+    unsigned char *p = (unsigned char *)0x42F1FD, c[7]; DWORD old; int rel = (int)((unsigned char *)pad_stub - (p + 5));
+    if (memcmp(p, want, 7)) return;   /* code inattendu : pas de relecture des touches */
+    c[0] = 0xE8; memcpy(c + 1, &rel, 4); c[5] = c[6] = 0x90;
+    VirtualProtect(p, 7, PAGE_EXECUTE_READWRITE, &old); memcpy(p, c, 7); VirtualProtect(p, 7, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 7);
+}
+static void door_hook(void) { if (!rp_door_hook()) door_snapshot(); ((void (*)(void))0x42E700)(); }
+static void door_hook_install(void) {   /* remplace "call 0x42E700" en 0x42E21B par un appel a door_hook */
+    unsigned char *p = (unsigned char *)0x42E21B; DWORD old; int rel = (int)((unsigned char *)door_hook - (p + 5));
+    if (p[0] != 0xE8 || *(int *)(p + 1) != (int)(0x42E700 - 0x42E220)) return;   /* code inattendu : pas d'enregistrement d'etat */
+    VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old); memcpy(p + 1, &rel, 4); VirtualProtect(p, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+}
+
 static SYSTEMTIME run_start;   /* heure du depart officiel : nom du fichier de la run */
 static void save_run(int fin) {   /* chaque run (finie ou non) : runs\AAAA-MM-JJ_HH-MM-SS.txt, meme format que le PB */
     char p[MAX_PATH], nm[48]; FILE *f; int i; SYSTEMTIME s = run_start;
@@ -126,6 +300,10 @@ static void save_run(int fin) {   /* chaque run (finie ou non) : runs\AAAA-MM-JJ
     }
     strcpy(strrchr(p, '.'), ".trk");
     if (nrec && (f = fopen(p, "wb"))) { fwrite(rec, sizeof(Smp), nrec, f); fclose(f); }
+    strcpy(strrchr(p, '.'), ".rpl");
+    if (nrpl && (f = fopen(p, "wb"))) { fwrite("RPL1", 1, 4, f); fwrite(rpl, 1, nrpl, f); fclose(f); }
+    strcpy(strrchr(p, '.'), ".rst");
+    if (nrst && (f = fopen(p, "wb"))) { fwrite("RST2", 1, 4, f); fwrite(rst, 1, nrst, f); fclose(f); }
 }
 
 static void fmt(char *o, unsigned t) {   /* 1/60 s -> h:mm:ss.cc (centiemes) */
@@ -315,18 +493,58 @@ static int keycap(int x, int y, int w, int s, const char *nm, int down) {   /* t
     text(nm, x + (w - tw) / 2, y + 2 * s, down ? 0x202020 : 0xB0B0B0, s);
     return w;
 }
+/* touches du jeu : REbirth lit 2 touches par action (Key_Def, ddraw+0x7015BC, 14 actions x 2) ; nous en gerons 4.
+   kdef = les 2 touches de REbirth (comme dans config.ini), kx = les touches 3 et 4 (keys_extra.txt).
+   A chaque image, tant qu'une touche 3 ou 4 est tenue (et pas la touche 2), elle prend la place de la touche 2 dans la table de REbirth. */
+static unsigned char kdef[28], kx[14][2], klast[28]; static int kready;
+static int kx_read(const char *file) {   /* lignes "action touche3 touche4" ; 1 si le fichier existe */
+    FILE *f = fopen(file, "r"); int a, b, c;
+    if (!f) return 0;
+    while (fscanf(f, "%d %d %d", &a, &b, &c) == 3)
+        if (a >= 0 && a < 14 && b >= 0 && b < 256 && c >= 0 && c < 256) { kx[a][0] = (unsigned char)b; kx[a][1] = (unsigned char)c; }
+    fclose(f); return 1;
+}
+static void kx_save(void) {
+    char p[MAX_PATH]; FILE *f; int a;
+    path(p, "keys_extra.txt");
+    if ((f = fopen(p, "w"))) { for (a = 0; a < 14; a++) if (kx[a][0] || kx[a][1]) fprintf(f, "%d %d %d\n", a, kx[a][0], kx[a][1]); fclose(f); }
+}
+static void keys_init(void) {
+    char p[MAX_PATH];
+    memcpy(kdef, g_base + 0x7015BC, 28); memcpy(klast, kdef, 28);
+    path(p, "keys_extra.txt"); kx_read(p);
+    kready = 1;
+}
+static int key_used(int vk) {   /* touche assignee a une action du jeu (touches 1 a 4) */
+    if (!kready) keys_init();
+    return vk && (memchr(kdef, vk, 28) || memchr(kx, vk, 28));
+}
+static void keys_apply(void) {
+    unsigned char *live = g_base + 0x7015BC; int a, j;
+    if (!kready) keys_init();
+    for (a = 0; a < 14; a++) {
+        unsigned char pick;
+        if (live[2 * a] != klast[2 * a] || live[2 * a + 1] != klast[2 * a + 1]) { kdef[2 * a] = live[2 * a]; kdef[2 * a + 1] = live[2 * a + 1]; }   /* change par le menu de touches de REbirth */
+        pick = kdef[2 * a + 1];
+        if (!(pick && (GetAsyncKeyState(pick) & 0x8000)))
+            for (j = 0; j < 2; j++) if (kx[a][j] && (GetAsyncKeyState(kx[a][j]) & 0x8000)) { pick = kx[a][j]; break; }
+        live[2 * a] = klast[2 * a] = kdef[2 * a]; live[2 * a + 1] = klast[2 * a + 1] = pick;
+    }
+}
 static int draw_keys(Pos p, int demo, int *w, int *h) {   /* touches assignees enfoncees (fleches a place fixe en T, les autres a droite) ; renvoie leur nombre */
     static const unsigned char AV[4] = {0x25, 0x28, 0x27, 0x26};
-    const unsigned char *kd = g_base + 0x7015BC;
     int i, j, c = 9 * p.s, gap = max(1, p.s), y1 = p.y + c + gap, x = p.x, n = 0;
     char nm[4];
-    for (i = 0; i < 4; i++) if (memchr(kd, AV[i], 28)) x = p.x + 3 * (c + gap);   /* place des fleches si au moins une est assignee */
+    for (i = 0; i < 4; i++) if (key_used(AV[i])) x = p.x + 3 * (c + gap);   /* place des fleches si au moins une est assignee */
     for (i = 0; i < 4; i++)
-        if (memchr(kd, AV[i], 28) && (demo || (GetAsyncKeyState(AV[i]) & 0x8000))) {   /* seulement si la fleche est assignee */
+        if (key_used(AV[i]) && (demo || (GetAsyncKeyState(AV[i]) & 0x8000))) {   /* seulement si la fleche est assignee */
             key_name(AV[i], nm);
             keycap(i < 3 ? p.x + i * (c + gap) : p.x + c + gap, i < 3 ? y1 : p.y, c, p.s, nm, !demo); n++;
         }
-    for (i = 0; i < 28; i++) {
+    unsigned char kd[56];   /* touches 1-2 puis 3-4 de chaque action */
+    if (!kready) keys_init();
+    memcpy(kd, kdef, 28); memcpy(kd + 28, kx, 28);
+    for (i = 0; i < 56; i++) {
         unsigned v = kd[i];
         if (!v || (v >= 0x25 && v <= 0x28) || !(demo || (GetAsyncKeyState(v) & 0x8000))) continue;
         for (j = 0; j < i && kd[j] != v; j++) ;
@@ -371,11 +589,11 @@ static int key_hit(int vk, DWORD *rep) {   /* appui, puis repetition apres 300 m
 }
 
 /* ---------- touches de la version (reassignables dans l'editeur, page HOTKEYS ; hotkeys.txt) ---------- */
-enum { A_HD, A_HUD, A_FPS, A_KEYS, A_TIMER, A_EDIT, A_SMOOTH, A_GL, A_HELP, A_HIST, NA };   /* mode immersif (shadow.c) mis de cote pour l'instant : plus de touche */
-static const char *AID[NA] = { "HD", "HUD", "FPS", "KEYS", "TIMER", "EDIT", "SMOOTH", "GL", "HELP", "HISTORY" };
+enum { A_HD, A_HUD, A_FPS, A_KEYS, A_TIMER, A_EDIT, A_SMOOTH, A_GL, A_HELP, A_HIST, A_STRETCH, A_CTRL, NA };   /* mode immersif (shadow.c) mis de cote pour l'instant : plus de touche */
+static const char *AID[NA] = { "HD", "HUD", "FPS", "KEYS", "TIMER", "EDIT", "SMOOTH", "GL", "HELP", "HISTORY", "STRETCH", "CONTROLS" };
 static const char *ADESC[NA] = { "HD TEXTURES ON/OFF", "HUD: OFF / DEBUG / HEALTH BARS", "FPS COUNTER", "KEY DISPLAY (PRESSED KEYS)",
-    "TIMER: TAP SHOW/HIDE - HOLD 1S RESET", "HUD EDITOR (GAME PAUSED)", "SMOOTH 60 FPS (NO INPUT LAG)", "GL TOOL: LAUNCHER AT RPD (BEFORE THE RUN)", "THIS HELP", "RUN HISTORY (MAIN MENU)" };
-static const unsigned char ADEF[NA] = { 'U', 'I', 'O', 'Y', 'T', 'P', 'K', 'G', 'H', 'L' };
+    "TIMER: TAP SHOW/HIDE - HOLD 1S RESET", "HUD EDITOR (GAME PAUSED)", "SMOOTH 60 FPS (NO INPUT LAG)", "GL TOOL: LAUNCHER AT RPD (BEFORE THE RUN)", "THIS HELP", "RUN HISTORY (MAIN MENU)", "STRETCH IMAGE TO FILL THE SCREEN", "GAME CONTROLS (MAIN MENU)" };
+static const unsigned char ADEF[NA] = { 'U', 'I', 'O', 'Y', 'T', 'P', 'K', 'G', 'H', 'L', 'N', 'J' };
 static unsigned char hot[NA];
 
 static void load_keys(void) {
@@ -404,7 +622,7 @@ static void reset_all(void) {   /* D dans l'editeur : toutes les touches et tout
 static const char *conflict(int vk, int self) {   /* NULL si la touche est libre */
     int i;
     if (vk == VK_ESCAPE || vk == VK_F9 || vk == VK_TAB || vk == VK_RETURN || vk == VK_LBUTTON || vk == VK_RBUTTON) return "RESERVED KEY";
-    if (memchr(g_base + 0x7015BC, vk, 28)) return "USED BY YOUR GAME CONTROLS";
+    if (key_used(vk)) return "USED BY YOUR GAME CONTROLS";
     for (i = 0; i < NA; i++) if (i != self && hot[i] == vk) return ADESC[i];
     return 0;
 }
@@ -423,12 +641,47 @@ static int gl_apply(int on) {
     return 1;
 }
 
+/* image etiree : REbirth copie l'image du jeu (rect source ddraw+0x401278) dans un rectangle 4:3 (ddraw+0x401288,
+   en coordonnees bureau, recalcule par REbirth a chaque changement de fenetre ; taille bureau en ddraw+0x401210/14).
+   ON plein ecran : le rectangle prend tout l'ecran. ON fenetre : la fenetre est elargie en 16:9 autour de son centre
+   et le rectangle prend toute la zone client. OFF : on remet le rectangle de REbirth et la fenetre en 4:3. */
+static int stretch_on;
+static void stretch_win(HWND hw, int cw, int want) {   /* change la largeur de la zone client, centree */
+    RECT wr; int dx = want - cw;
+    GetWindowRect(hw, &wr);
+    SetWindowPos(hw, 0, wr.left - dx / 2, wr.top, wr.right - wr.left + dx, wr.bottom - wr.top, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+static void stretch_apply(void) {
+    static int orig[4], mine[4], have, wide; static HWND hw;
+    int *r = (int *)(g_base + 0x401288), w = *(int *)(g_base + 0x401210), h = *(int *)(g_base + 0x401214), fs;
+    RECT c; POINT o = { 0, 0 };
+    if (memcmp(r, mine, 16)) { memcpy(orig, r, 16); have = 1; }   /* rectangle de REbirth (nouveau, F8, fenetre deplacee) */
+    if (!have || w <= 0 || h <= 0) return;
+    if (!hw) hw = FindWindowA("Bio3", NULL);
+    fs = orig[1] == 0 && orig[3] == h;
+    if (!stretch_on || (!fs && !hw)) {
+        if (wide && hw && !fs && GetClientRect(hw, &c) && c.bottom > 0) stretch_win(hw, c.right, c.bottom * 4 / 3);
+        wide = 0;
+        if (!memcmp(r, mine, 16)) memcpy(r, orig, 16);
+        memset(mine, 0, 16);
+        return;
+    }
+    if (fs) { mine[0] = mine[1] = 0; mine[2] = w; mine[3] = h; }
+    else {
+        if (!GetClientRect(hw, &c) || c.bottom <= 0) return;
+        if (c.right != (c.bottom * 16 + 4) / 9) { stretch_win(hw, c.right, (c.bottom * 16 + 4) / 9); wide = 1; GetClientRect(hw, &c); }
+        ClientToScreen(hw, &o);
+        mine[0] = o.x; mine[1] = o.y; mine[2] = o.x + c.right; mine[3] = o.y + c.bottom;
+    }
+    memcpy(r, mine, 16);
+}
+
 /* choix du joueur gardes d'un lancement a l'autre (settings.txt) : HD, 60 FPS, GL */
 static void save_settings(void) {
     extern int interp_enabled; char p[MAX_PATH]; FILE *f;
     path(p, "settings.txt");
     if ((f = fopen(p, "w"))) {
-        fprintf(f, "HD %d\nFPS60 %d\nGL %d\n", !g_base[0x96A00C], interp_enabled, *(int *)(g_base + 0x701174) != 0);
+        fprintf(f, "HD %d\nFPS60 %d\nGL %d\nSTRETCH %d\n", !g_base[0x96A00C], interp_enabled, *(int *)(g_base + 0x701174) != 0, stretch_on);
         fclose(f);
     }
 }
@@ -439,6 +692,7 @@ static void load_settings(void) {   /* sans fichier : on garde l'etat du lanceme
     while (fscanf(f, "%15s %d", id, &v) == 2) {
         if (!strcmp(id, "HD")) g_base[0x96A00C] = !v;
         else if (!strcmp(id, "FPS60")) interp_enabled = v != 0;
+        else if (!strcmp(id, "STRETCH")) stretch_on = v != 0;
         else if (!strcmp(id, "GL") && (*(int *)(g_base + 0x701174) != 0) != (v != 0)) gl_apply(v != 0);
     }
     fclose(f);
@@ -481,6 +735,14 @@ static void ov_end(Ov *o) { flush(); g_dc = 0; BitBlt(o->wdc, 0, 0, o->cw, o->ch
 static void ov_close(Ov *o) {
     DeleteObject(o->bmp); DeleteDC(o->mdc); ReleaseDC(o->w, o->wdc); DestroyWindow(o->w);
     ((void (*)(void))(g_base + 0xC1710))();   /* reprise : l'IGT ne compte pas la pause */
+    {   /* la reprise de REbirth ne relance le son que si un de ses drapeaux (ddraw+0x70116C) est reste a 0 depuis la pause :
+           sinon le son restait coupe. On relance nous-memes le moteur audio s'il est encore marque "arrete" (bit 0 en +0x1C). */
+        unsigned char *snd = *(unsigned char **)(g_base + 0x701188); void **eng;
+        if (snd && (eng = *(void ***)(snd + 4)) && (*(unsigned *)(snd + 0x1C) & 1)) {
+            ((long (__stdcall *)(void *))(*(void ***)eng)[0x20 / 4])(eng);
+            *(unsigned *)(snd + 0x1C) &= ~1u;
+        }
+    }
 }
 
 /* ---------- historique des runs (runs\*.txt + trajets .trk + nom choisi .name), touche L au menu principal ---------- */
@@ -780,6 +1042,125 @@ static void menu(HWND game) {
     ov_close(&o);
 }
 
+/* ---------- menu des touches du jeu (4 touches par action : 1 et 2 dans Key_Def de config.ini, 3 et 4 dans keys_extra.txt) ----------
+   l'ordre des lignes et les noms sont ceux du menu de touches de REbirth (table ddraw 0x10402068) ; cases 5 et 11 inutilisees */
+static const unsigned char CSLOT[12] = { 0, 1, 2, 3, 4, 6, 7, 8, 13, 9, 10, 12 };
+static const char *CNAME[12] = { "FORWARD", "BACKWARD", "TURN LEFT", "TURN RIGHT", "CHANGE TARGET", "AIM (ENEMIES)", "AIM (ALL)",
+    "MAP", "STATUS", "RUN / CANCEL", "FIRE / CONFIRM", "OPTION SCREEN" };
+static int cfg_path(char *p) {   /* config.ini du jeu, a cote de l'exe */
+    GetModuleFileNameA(0, p, MAX_PATH); strcpy(strrchr(p, '\\') + 1, "config.ini"); return 1;
+}
+static int keydef_read(const char *file, unsigned char *k) {   /* 1 si une ligne Key_Def de 28 octets a ete lue */
+    char line[256]; FILE *f = fopen(file, "r"); int ok = 0;
+    if (!f) return 0;
+    while (!ok && fgets(line, sizeof line, f)) {
+        char *c = line; int i, v, n;
+        while (*c == ' ' || *c == '\t') c++;
+        if (_strnicmp(c, "Key_Def", 7) || !(c = strchr(c, '='))) continue;
+        c++;
+        for (i = 0; i < 28 && sscanf(c, " %x%n", &v, &n) == 1 && v >= 0 && v < 256; i++) { k[i] = (unsigned char)v; c += n; }
+        ok = i == 28;
+    }
+    fclose(f); return ok;
+}
+static int keydef_save(void) {   /* reecrit la ligne Key_Def de config.ini avec les touches en memoire */
+    char p[MAX_PATH], *buf, *ln, *end, nl[128]; FILE *f; long sz; int i, n = 0; const unsigned char *k = kdef;
+    cfg_path(p);
+    if (!(f = fopen(p, "rb"))) return 0;
+    fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz <= 0 || sz > 1 << 20 || !(buf = (char *)malloc(sz + 1))) { fclose(f); return 0; }
+    sz = (long)fread(buf, 1, sz, f); buf[sz] = 0; fclose(f);
+    for (ln = buf; ln && *ln; ln = strchr(ln, '\n') ? strchr(ln, '\n') + 1 : 0) {
+        char *c = ln; while (*c == ' ' || *c == '\t') c++;
+        if (!_strnicmp(c, "Key_Def", 7) && (c[7] == ' ' || c[7] == '=' || c[7] == '\t')) break;
+    }
+    if (!ln || !*ln) { free(buf); return 0; }   /* pas de ligne Key_Def : on n'ajoute rien dans le fichier de REbirth */
+    end = ln; while (*end && *end != '\r' && *end != '\n') end++;
+    n = sprintf(nl, "Key_Def =");
+    for (i = 0; i < 28; i++) n += sprintf(nl + n, " %02X", k[i]);
+    if ((f = fopen(p, "wb"))) { fwrite(buf, 1, ln - buf, f); fwrite(nl, 1, n, f); fwrite(end, 1, strlen(end), f); fclose(f); }
+    free(buf); return f != 0;
+}
+static int pick_folder(HWND owner, char *out) {   /* fenetre Windows de choix d'un dossier */
+    BROWSEINFOA bi; LPITEMIDLIST id; int ok;
+    memset(&bi, 0, sizeof bi); bi.hwndOwner = owner; bi.lpszTitle = "Choose a Resident Evil 3 folder (with its config.ini) to import its keys";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    CoInitialize(0);
+    if (!(id = SHBrowseForFolderA(&bi))) return 0;
+    ok = SHGetPathFromIDListA(id, out); CoTaskMemFree(id);
+    return ok;
+}
+static unsigned char *kslot(int row, int col) {   /* touche 1..4 d'une ligne du menu */
+    return col < 2 ? &kdef[CSLOT[row] * 2 + col] : &kx[CSLOT[row]][col - 2];
+}
+static void controls(HWND game) {
+    char nm[96], ek[4], msg[64] = ""; DWORD msg_until = 0, rep[2] = {0};
+    int row = 0, col = 0, waiting = 0, dirty = 1, run = 1, i; Ov o;
+    ov_open(&o, game);
+    key_hit(hot[A_CTRL], 0);
+    while (run) {
+        if (!ov_pump()) break;
+        if (focused() && waiting) {
+            int vk;
+            for (vk = 8; vk < 255; vk++) {
+                if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LBUTTON || vk == VK_RBUTTON || !key_hit(vk, 0)) continue;
+                if (vk == VK_ESCAPE) { waiting = 0; dirty = 1; break; }
+                for (i = 0; i < NA && hot[i] != vk; i++) ;
+                if (vk == VK_F9 || i < NA) { sprintf(msg, "%.60s", vk == VK_F9 ? "F9 IS RESERVED (RESET)" : ADESC[i]); msg_until = GetTickCount() + 2500; dirty = 1; break; }
+                *kslot(row, col) = (unsigned char)vk; keydef_save(); kx_save(); waiting = 0; dirty = 1; break;
+            }
+        } else if (focused()) {
+            if (key_hit(hot[A_CTRL], 0) || key_hit(VK_ESCAPE, 0)) run = 0;
+            if (key_hit(VK_UP, &rep[0])) { row = (row + 11) % 12; dirty = 1; }
+            if (key_hit(VK_DOWN, &rep[1])) { row = (row + 1) % 12; dirty = 1; }
+            if (key_hit(VK_LEFT, 0)) { col = (col + 3) % 4; dirty = 1; }
+            if (key_hit(VK_RIGHT, 0)) { col = (col + 1) % 4; dirty = 1; }
+            if (key_hit(VK_RETURN, 0)) { waiting = 1; msg[0] = 0; dirty = 1; }
+            if (key_hit(VK_DELETE, 0) || key_hit(VK_BACK, 0)) { *kslot(row, col) = 0; keydef_save(); kx_save(); dirty = 1; }
+            if (key_hit('I', 0)) {   /* IMPORT MY KEYS : la ligne Key_Def du config.ini d'un autre dossier RE3 */
+                char d[MAX_PATH], f[MAX_PATH + 40]; unsigned char nk[28];
+                if (pick_folder(game, d)) {
+                    sprintf(f, "%s\\config.ini", d);
+                    if (keydef_read(f, nk)) {   /* touches 1-2 de son config.ini, 3-4 si ce dossier a aussi RE3 Speedrun */
+                        memcpy(kdef, nk, 28); memset(kx, 0, sizeof kx);
+                        sprintf(f, "%s\\_hd_outils\\timer\\keys_extra.txt", d); kx_read(f);
+                        keydef_save(); kx_save(); strcpy(msg, "KEYS IMPORTED");
+                    }
+                    else strcpy(msg, "NO KEYS FOUND (NEEDS A CONFIG.INI WITH KEY_DEF)");
+                    msg_until = GetTickCount() + 3000;
+                }
+                SetForegroundWindow(game); dirty = 1;
+            }
+        }
+        if (dirty) {
+            int w;
+            ov_begin(&o);
+            key_name(hot[A_CTRL], ek);
+            rect(0x101010, 16, 14, 288, 212);
+            text("GAME CONTROLS - GAME PAUSED", 160 - 54, 20, 0xFFFFFF, 1);
+            for (i = 0; i < 4; i++) { sprintf(nm, "KEY %d", i + 1); text(nm, 118 + 44 * i + 2, 34, 0x808080, 1); }
+            for (i = 0; i < 12; i++) {
+                int y = 44 + 13 * i, c;
+                if (i == row) rect(0x303030, 20, y - 2, 280, 12);
+                text(CNAME[i], 24, y + 1, i == row ? 0x00FFFF : 0xC0C0C0, 1);
+                for (c = 0; c < 4; c++) {
+                    unsigned v = *kslot(i, c); int x = 118 + 44 * c, on = i == row && c == col;
+                    if (on && waiting) { text((GetTickCount() / 400) & 1 ? "PRESS" : "", x + 2, y + 1, 0x00FFFF, 1); continue; }
+                    if (v) { key_name(v, nm); keycap(x, y - 1, 24, 1, nm, on); }
+                    else { rect(on ? 0x606060 : 0x282828, x, y - 1, 24, 9); text("-", x + 10, y + 1, 0x707070, 1); }
+                }
+            }
+            if (msg[0] && GetTickCount() < msg_until) text(msg, 160 - (int)strlen(msg) * 2, 202, 0x8080FF, 1);
+            sprintf(nm, "ARROWS SELECT  ENTER CHANGE  DEL CLEAR  I IMPORT MY KEYS  %s/ESC CLOSE", ek);
+            w = (int)strlen(nm) * 4; text(nm, 160 - w / 2, 214, 0xA0A0A0, 1);
+            ov_end(&o);
+            dirty = waiting || (msg[0] && GetTickCount() < msg_until + 50);
+        }
+        Sleep(15);
+    }
+    ov_close(&o);
+}
+
 /* ---------- menu principal : signature + touches GL / aide (dans la bande noire au-dessus de l'image) ---------- */
 static unsigned fade(unsigned c, int f) {   /* f : 0..256 */
     return ((c >> 16 & 255) * f >> 8) << 16 | ((c >> 8 & 255) * f >> 8) << 8 | ((c & 255) * f >> 8);
@@ -790,11 +1171,11 @@ static void title_screen(DWORD since) {
     char nm[4]; int gl = *(int *)(g_base + 0x701174) != 0;
     if (U8(0xA449E1) != 0) {   /* ecrans avant la run (difficulte, costume...) : les modes a la place du titre, en haut */
         extern int interp_enabled, interp_on;
-        static const char *NM[5] = { "HD MODE", "60 FPS", "GL TOOL", "SRT", "TIMER" };
-        int act[5] = { A_HD, A_SMOOTH, A_GL, A_HUD, A_TIMER }, on[5];
+        static const char *NM[6] = { "HD MODE", "60 FPS", "GL TOOL", "SRT", "TIMER", "STRETCH" };
+        int act[6] = { A_HD, A_SMOOTH, A_GL, A_HUD, A_TIMER, A_STRETCH }, on[6];
         { extern int hdbg_ready(void); on[0] = hdbg_ready() && !g_base[0x96A00C]; } on[1] = interp_on && interp_enabled; on[2] = gl;
-        on[3] = lay[E_VIE].on; on[4] = lay[E_TIMER].on;
-        for (i = 0; i < 5; i++) {   /* 3 colonnes x 2 lignes, y 3..22 (au-dessus de l'image) */
+        on[3] = lay[E_VIE].on; on[4] = lay[E_TIMER].on; on[5] = stretch_on;
+        for (i = 0; i < 6; i++) {   /* 3 colonnes x 2 lignes, y 3..22 (au-dessus de l'image) */
             int y = 3 + 10 * (i / 3), xx = 6 + 106 * (i % 3);
             key_name(hot[act[i]], nm); xx += keycap(xx, y, 0, 1, nm, on[i]) + 3;
             xx += text(NM[i], xx, y + 2, fade(0xC0C0C0, f), 1) + 4;
@@ -811,6 +1192,7 @@ static void title_screen(DWORD since) {
         x -= 8 + 43; text(gl ? "GL TOOL ON" : "GL TOOL OFF", x, 20, gl ? 0x40E040 : 0x909090, 1);
         key_name(hot[A_GL], nm); keycap(x - 2 - 9, 18, 0, 1, nm, gl);
         if (hot[A_HIST]) { x -= 2 + 9 + 8 + 28; text("HISTORY", x, 20, 0x909090, 1); key_name(hot[A_HIST], nm); keycap(x - 2 - 9, 18, 0, 1, nm, 0); }
+        if (hot[A_CTRL]) { x -= 2 + 9 + 8 + 32; text("CONTROLS", x, 20, 0x909090, 1); key_name(hot[A_CTRL], nm); keycap(x - 2 - 9, 18, 0, 1, nm, 0); }
     }
     }
 }
@@ -844,6 +1226,14 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
     unsigned st = STATE, total = TOTAL, pos = (STAGE << 8) | ROOM, igt, t;
     igt = (st & 0x4000) ? total : CURR - SAVE + total;
     if (!loaded) { loaded = 1; load(); load_layout(); load_keys(); probe(); load_settings(); last_pos = pos; last_total = total; }
+    if (g_base) keys_apply();   /* touches 3 et 4 des actions du jeu */
+    { static int hooked; if (!hooked) { hooked = 1; door_hook_install(); pad_hook_install(); } }
+    if ((st & 0x8000000) && !rp_pending) {   /* essai : runs\replay.txt = "<run>.txt <porte> [decalage]" relance cette porte */
+        static int poll; char p[MAX_PATH], fn[40]; int d = 0, lag = 0, md = 3; FILE *f;
+        if (++poll % 30 == 0) { path(p, "replay.txt");
+            if ((f = fopen(p, "r"))) { int ok = fscanf(f, "%39s %d %d %d", fn, &d, &lag, &md) >= 2; fclose(f); DeleteFileA(p); if (ok) { rp_lag = lag; rp_mode = md; replay_start(fn, d); } } }
+    }
+    if (rp_on && focused() && (GetAsyncKeyState(VK_F9) & 0x8000)) rp_stop();
     {   /* ecrans avant la run : T et I choisissent ce qui s'affiche pendant la run (sauve dans hud_layout.txt) */
         int prerun = OLDRM == 0xFF && OLDCAM == 0xFF && HP == 0 && U8(0xA449E0) == 3 && U8(0xA449E1) != 0;
         static int pt, pi;
@@ -858,8 +1248,8 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
         if (running && full_run && ncur) save_run(0);   /* run abandonnee (F9, titre, game over) : gardee dans l'historique */
         running = 0; finished = 0; ncur = 0; idx = 0; offset = 0;
     }
-    if (!running && !finished && ROOM == 13 && CAM == 11 && (st & 0x8000000)) {        /* depart officiel */
-        running = 1; full_run = 1; visible = 1; offset = 0; ncur = 0; idx = 0; nrec = 0; GetLocalTime(&run_start);
+    if (!rp_on && !rp_pending && !running && !finished && ROOM == 13 && CAM == 11 && (st & 0x8000000)) {        /* depart officiel */
+        running = 1; full_run = 1; visible = 1; offset = 0; ncur = 0; idx = 0; nrec = 0; nrpl = 0; if (caprpl < 0) caprpl = 0; nrst = 0; if (caprst < 0) caprst = 0; if (snap_prev) memset(snap_prev, 0, SNAP_N); GetLocalTime(&run_start);
         if (g_base) { *(int *)(g_base + 0x701154) = lay[E_VIE].on || lay[E_BOSS].on ? 2 : 0; g_base[0x96A039] = 1; }   /* SRT selon le choix d'avant la run, touches allumees, FPS laisses tels quels */
     }
 
@@ -875,7 +1265,8 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
     }
 
     t = !running && !finished ? 0 : igt >= offset ? igt - offset : 0;   /* hors run : 0:00.00 */
-    if (running && full_run) rec_add(t);
+    if (running && full_run) { rec_add(t); rpl_add(t); }
+    rst_on = running && full_run; cur_t = t;
     if (running && pos != last_pos) {   /* porte franchie */
         add_split(door_name(OLDRM, ROOM), t);
         if (full_run && !pb_fin && ncur > npb) save_pb(0);   /* pas encore de run fini : garder le plus avance */
@@ -893,6 +1284,8 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
         toast = GetTickCount() + 1500; }                                          /* HD : drapeau lu par patch_f5 */
     if (key_edge(hot[A_HUD], &ed[1])) { int *m = (int *)(g_base + 0x701154); *m = (*m + 1) % 3; }   /* off / debug / barres */
     if (key_edge(hot[A_FPS], &ed[2])) g_base[0x96A038] ^= 1;
+    { static int sd; if (key_edge(hot[A_STRETCH], &sd)) { stretch_on = !stretch_on; tmsg = stretch_on ? "STRETCH ON" : "STRETCH OFF"; tcol = stretch_on ? 0x40E040 : 0x8080FF; toast = GetTickCount() + 1500; save_settings(); } }
+    stretch_apply();
     if (key_edge(hot[A_KEYS], &ed[3])) g_base[0x96A039] ^= 1;
     if (key_edge(hot[A_SMOOTH], &kdown)) { extern int interp_enabled; interp_enabled = !interp_enabled; tmsg = interp_enabled ? "60 FPS ON" : "60 FPS OFF"; tcol = interp_enabled ? 0x40E040 : 0x8080FF; toast = GetTickCount() + 1500; save_settings(); }
     if (focused() && hot[A_EDIT] && (GetAsyncKeyState(hot[A_EDIT]) & 0x8000)) { if (!pdown) { pdown = 1; menu_state = 1; } } else pdown = 0;
@@ -904,6 +1297,7 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
         int title = OLDRM == 0xFF && OLDCAM == 0xFF && HP == 0 && U8(0xA449E0) == 3;   /* 0 logos, 2 fondu, 3 menu principal */
         if (key_edge(hot[A_HELP], &hdown) && title && U8(0xA449E1) == 0) { help_menu(GetForegroundWindow()); return; }
         { static int ldown; if (key_edge(hot[A_HIST], &ldown) && title && U8(0xA449E1) == 0) { history(GetForegroundWindow()); return; } }
+        { static int cdown; if (key_edge(hot[A_CTRL], &cdown) && title && U8(0xA449E1) == 0) { controls(GetForegroundWindow()); return; } }
         if (key_edge(hot[A_GL], &gdown) && title) { gl_apply(!*(int *)(g_base + 0x701174)); save_settings(); }   /* GL : seulement avant la run */
         if (!title) title_t = 0;
         else { if (!title_t) title_t = GetTickCount(); title_screen(GetTickCount() - title_t); }

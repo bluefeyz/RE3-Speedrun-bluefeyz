@@ -1,11 +1,11 @@
 # RE3 Speedrun - installer and updater (Windows PowerShell 5.1, no extra software needed)
-# Installs the mod into an existing RE3 folder (Japanese SourceNext exe + Classic REbirth 1.0.3.0) and updates it from GitHub.
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+# Installs the mod into an existing RE3 folder (Simplified Chinese PC version) and updates it from GitHub.
+# Classic REbirth 1.0.3.0 is needed too: if it is missing, the installer takes it from the official zip the player downloaded.
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing, System.IO.Compression.FileSystem
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $Repo      = 'bluefeyz/RE3-Speedrun-bluefeyz'
 $Here      = Split-Path -Parent $PSScriptRoot          # repository / download root
-$ExeOrig   = 'BIOHAZARD(R) 3 PC.exe'
 $ExeSpeed  = 'BIOHAZARD (R) 3 Speedrun.exe'
 $PrefDir   = Join-Path $env:APPDATA 'RE3Speedrun'
 $PrefFile  = Join-Path $PrefDir 'game_folder.txt'
@@ -32,13 +32,62 @@ function Apply-Patch([byte[]]$orig, $patch) {   # same format as tools/make_patc
     $out
 }
 
-function Resolve-GameFolder([string]$dir) {   # accept the Steam root too: use its japanese subfolder
-    foreach ($d in @($dir, (Join-Path $dir 'japanese'))) {
-        if ((Test-Path -LiteralPath (Join-Path $d 'ddraw.dll')) -and
-            ((Test-Path -LiteralPath (Join-Path $d $ExeOrig)) -or (Test-Path -LiteralPath (Join-Path $d $ExeSpeed)))) { return $d }
+Add-Type -TypeDefinition @'
+public static class Re3Crc {
+    public static uint Crc(byte[] b, int off, int len) {   // CRC-32, same as zlib
+        uint c = 0xFFFFFFFF;
+        for (int i = off; i < off + len; i++) { c ^= b[i]; for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (uint)-(int)(c & 1)); }
+        return ~c;
+    }
+}
+'@
+$ChineseCode = [uint32]3206878188   # 0xBF2513EC   # Classic REbirth's own check: CRC-32 of the 0x7800 code bytes at RVA 0x1000
+
+function Get-CodeHash([string]$file) {   # $null if not a plain Windows exe
+    try {
+        $b = [IO.File]::ReadAllBytes($file)
+        $pe = [BitConverter]::ToInt32($b, 0x3C); $n = [BitConverter]::ToUInt16($b, $pe + 6); $opt = [BitConverter]::ToUInt16($b, $pe + 20)
+        $sec = $pe + 24 + $opt
+        for ($i = 0; $i -lt $n; $i++) {
+            $o = $sec + 40 * $i; $va = [BitConverter]::ToUInt32($b, $o + 12); $raw = [BitConverter]::ToUInt32($b, $o + 16); $ptr = [BitConverter]::ToUInt32($b, $o + 20)
+            if ($va -le 0x1000 -and 0x1000 + 0x7800 -le $va + $raw) { return [Re3Crc]::Crc($b, [int]($ptr + 0x1000 - $va), 0x7800) }
+        }
+    } catch { }
+    $null
+}
+
+function Find-GameExe([string]$dir) {   # the Simplified Chinese RE3 exe, whatever its name
+    Get-ChildItem -LiteralPath $dir -Filter *.exe -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Length -gt 1MB -and (Get-CodeHash $_.FullName) -eq $ChineseCode } | Select-Object -First 1
+}
+
+function Resolve-GameFolder([string]$dir) {   # the folder itself, or one of its subfolders (a Steam root, for example)
+    if (-not $dir -or -not (Test-Path -LiteralPath $dir)) { return $null }
+    foreach ($d in @((Get-Item -LiteralPath $dir).FullName) + @(Get-ChildItem -LiteralPath $dir -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })) {
+        if (Find-GameExe $d) { return $d }
     }
     $null
 }
+
+function Find-RebirthDdraw($patch) {   # Classic REbirth's ddraw.dll from an official zip in the Downloads folder
+    $dl = Join-Path $env:USERPROFILE 'Downloads'
+    # only Classic REbirth's own zips (re3cr-....zip): never open the player's other downloads
+    foreach ($z in Get-ChildItem -LiteralPath $dl -Filter 're3cr*.zip' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending) {
+        try {
+            $zip = [IO.Compression.ZipFile]::OpenRead($z.FullName)
+            try {
+                foreach ($e in $zip.Entries) {
+                    if ($e.Name -ne 'ddraw.dll') { continue }
+                    $ms = New-Object IO.MemoryStream; $s = $e.Open(); $s.CopyTo($ms); $s.Close()
+                    $b = $ms.ToArray()
+                    if ((Get-Sha $b) -eq $patch.OrigSha) { return $b }
+                }
+            } finally { $zip.Dispose() }
+        } catch { }
+    }
+    $null
+}
+$RebirthPage = 'https://classicrebirth.com/index.php/download/resident-evil-3-classic-rebirth/'
 
 function Set-IniValue([string]$file, [string]$key, [string]$value) {
     $t = [IO.File]::ReadAllText($file)
@@ -54,12 +103,19 @@ function Install-Speedrun([string]$src, [string]$game, [scriptblock]$log) {
     # 1) ddraw.dll: apply our changes to the player's own Classic REbirth (never shipped here)
     $patch = Read-Patch (Join-Path $src 'files\ddraw.patch')
     $dd = Join-Path $game 'ddraw.dll'; $ddOrig = Join-Path $bak 'ddraw.dll.original'
-    $cur = [IO.File]::ReadAllBytes($dd); $curSha = Get-Sha $cur
+    $cur = if (Test-Path -LiteralPath $dd) { [IO.File]::ReadAllBytes($dd) } else { $null }; $curSha = if ($cur) { Get-Sha $cur } else { '' }
     if ($curSha -eq $patch.NewSha) { & $log 'ddraw.dll: already up to date.' }
     else {
         if ($curSha -eq $patch.OrigSha) { [IO.File]::WriteAllBytes($ddOrig, $cur); $base = $cur }
         elseif ((Test-Path -LiteralPath $ddOrig) -and ((Get-Sha ([IO.File]::ReadAllBytes($ddOrig))) -eq $patch.OrigSha)) { $base = [IO.File]::ReadAllBytes($ddOrig) }
-        else { throw 'This ddraw.dll is not Classic REbirth for RE3 version 1.0.3.0. Install that version first (in the folder with the Japanese exe).' }
+        elseif ($base = Find-RebirthDdraw $patch) {
+            if ($cur -and -not (Test-Path -LiteralPath (Join-Path $bak 'ddraw.dll.before'))) { [IO.File]::WriteAllBytes((Join-Path $bak 'ddraw.dll.before'), $cur) }
+            [IO.File]::WriteAllBytes($ddOrig, $base); & $log 'Classic REbirth 1.0.3.0 found in your Downloads folder.'
+        }
+        else {
+            Start-Process $RebirthPage
+            throw "Classic REbirth 1.0.3.0 is needed. Its download page just opened: download the zip (keep it in your Downloads folder, no need to unzip), then click Install again."
+        }
         [IO.File]::WriteAllBytes($dd, (Apply-Patch $base $patch))
         & $log 'ddraw.dll: patched (original saved in _backup_speedrun).'
     }
@@ -75,6 +131,9 @@ function Install-Speedrun([string]$src, [string]$game, [scriptblock]$log) {
 
     # 3) REbirth settings: start the game directly (no REbirth window); HD loader on if HD textures are present
     $ini = Join-Path $game 'config.ini'
+    if (-not (Test-Path -LiteralPath $ini)) {   # fresh install: REbirth fills in everything else with its defaults
+        [IO.File]::WriteAllText($ini, "[DLL]`r`nBootConfig = 0`r`nHDTextures = 0`r`n", [Text.Encoding]::ASCII)
+    }
     if (Test-Path -LiteralPath $ini) {
         if (-not (Test-Path -LiteralPath (Join-Path $bak 'config.ini'))) { Copy-Item -LiteralPath $ini (Join-Path $bak 'config.ini') }
         Set-IniValue $ini 'BootConfig' '0'
@@ -84,7 +143,7 @@ function Install-Speedrun([string]$src, [string]$game, [scriptblock]$log) {
 
     # 4) game exe under the speedrun name (the original stays) + desktop shortcut
     $exe = Join-Path $game $ExeSpeed
-    if (-not (Test-Path -LiteralPath $exe)) { Copy-Item -LiteralPath (Join-Path $game $ExeOrig) $exe; & $log "Created $ExeSpeed." }
+    if (-not (Test-Path -LiteralPath $exe)) { Copy-Item -LiteralPath (Find-GameExe $game).FullName $exe; & $log "Created $ExeSpeed." }
     $ws = New-Object -ComObject WScript.Shell
     $lnk = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath('Desktop')) 'RE3 Speedrun.lnk'))
     $lnk.TargetPath = $exe; $lnk.WorkingDirectory = $game; $lnk.Save()
@@ -116,7 +175,7 @@ if ($env:RE3SPEEDRUN_NOUI) { return }   # tests: load the functions only
 
 # ---------- window ----------
 $f = New-Object Windows.Forms.Form -Property @{ Text = 'RE3 Speedrun - Installer'; Size = '560,380'; StartPosition = 'CenterScreen'; FormBorderStyle = 'FixedDialog'; MaximizeBox = $false }
-$lbl = New-Object Windows.Forms.Label -Property @{ Text = 'RE3 folder (the one with BIOHAZARD(R) 3 PC.exe and Classic REbirth):'; Location = '12,12'; AutoSize = $true }
+$lbl = New-Object Windows.Forms.Label -Property @{ Text = 'Your Resident Evil 3 folder (Simplified Chinese PC version):'; Location = '12,12'; AutoSize = $true }
 $box = New-Object Windows.Forms.TextBox -Property @{ Location = '12,34'; Width = 430 }
 $browse = New-Object Windows.Forms.Button -Property @{ Text = 'Browse...'; Location = '450,32'; Width = 82 }
 $install = New-Object Windows.Forms.Button -Property @{ Text = 'Install'; Location = '12,68'; Width = 120; Height = 30 }
@@ -146,7 +205,7 @@ $browse.Add_Click({
 })
 $install.Add_Click({
     $g = Resolve-GameFolder $box.Text
-    if (-not $g) { & $log "No RE3 found there. Pick the folder that contains $ExeOrig and ddraw.dll."; return }
+    if (-not $g) { & $log 'No Simplified Chinese RE3 found there. RE3 Speedrun needs the Simplified Chinese PC version of Resident Evil 3: pick the folder that contains its exe.'; return }
     try { Install-Speedrun $Here $g $log; & $log 'Done. Launch the game with the RE3 Speedrun shortcut.' } catch { & $log "ERROR: $($_.Exception.Message)" }
     Show-Versions | Out-Null
 })
