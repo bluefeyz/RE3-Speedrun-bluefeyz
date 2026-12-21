@@ -33,7 +33,7 @@ Run the installer again and click **Check for updates**. It downloads the latest
 | U | HD textures on/off |
 | K | Smooth 60 FPS |
 | G | GL Tool (main menu) |
-| L | Run history and room replays (main menu) |
+| L | Run history (main menu): every run, finished or not; N to rename; full-run or section replays |
 | H | Help (main menu) |
 | P | HUD editor (positions, sizes, hotkeys) |
 | F9 | Back to menu, timer resets |

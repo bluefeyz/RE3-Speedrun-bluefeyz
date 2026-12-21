@@ -113,14 +113,14 @@ static void rec_add(unsigned t) {
     rec[nrec].t = t; rec[nrec].stage = (unsigned char)STAGE; rec[nrec].room = ROOM; rec[nrec].x = (short)PX; rec[nrec].z = (short)PZ; nrec++;
 }
 
-static void save_run(void) {   /* chaque run finie : runs\AAAA-MM-JJ_HH-MM-SS.txt, meme format que le PB */
-    char p[MAX_PATH], nm[48]; FILE *f; int i; SYSTEMTIME s;
+static SYSTEMTIME run_start;   /* heure du depart officiel : nom du fichier de la run */
+static void save_run(int fin) {   /* chaque run (finie ou non) : runs\AAAA-MM-JJ_HH-MM-SS.txt, meme format que le PB */
+    char p[MAX_PATH], nm[48]; FILE *f; int i; SYSTEMTIME s = run_start;
     path(p, "runs"); CreateDirectoryA(p, 0);
-    GetLocalTime(&s);
     sprintf(nm, "runs\\%04u-%02u-%02u_%02u-%02u-%02u.txt", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond);
     path(p, nm);
     if ((f = fopen(p, "w"))) {
-        fprintf(f, "FIN 1\n");
+        fprintf(f, "FIN %d\n", fin);
         for (i = 0; i < ncur; i++) fprintf(f, "%u %s\n", cur[i].t, cur[i].name);
         fclose(f);
     }
@@ -483,18 +483,24 @@ static void ov_close(Ov *o) {
     ((void (*)(void))(g_base + 0xC1710))();   /* reprise : l'IGT ne compte pas la pause */
 }
 
-/* ---------- historique des runs finies (runs\*.txt + trajets .trk), touche L au menu principal ---------- */
+/* ---------- historique des runs (runs\*.txt + trajets .trk + nom choisi .name), touche L au menu principal ---------- */
 #define MAXR 300
-typedef struct { char file[32]; unsigned fin; int n; } RunE;
+typedef struct { char file[32], name[28]; unsigned fin; int n, done; } RunE;
 static int cmp_run(const void *a, const void *b) { return strcmp(((const RunE *)b)->file, ((const RunE *)a)->file); }   /* plus recente en premier */
-static Smp *load_trk(const char *txt, int *n) {   /* trajet d'une run (meme nom, .trk) ; NULL si absent */
-    char p[MAX_PATH], q[64]; FILE *f; long sz; Smp *o = 0;
-    *n = 0; sprintf(q, "runs\\%s", txt); strcpy(strrchr(q, '.'), ".trk"); path(p, q);
+static void side_path(char *out, const char *txt, const char *ext) {   /* runs\<run>.<ext> */
+    char q[64]; sprintf(q, "runs\\%s", txt); strcpy(strrchr(q, '.'), ext); path(out, q);
+}
+static Smp *load_trk(const char *txt, int *n) {   /* trajet d'une run ; NULL si absent */
+    char p[MAX_PATH]; FILE *f; long sz; Smp *o = 0;
+    *n = 0; side_path(p, txt, ".trk");
     if (!(f = fopen(p, "rb"))) return 0;
     fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
     if (sz >= (long)sizeof(Smp) && (o = (Smp *)malloc(sz))) *n = (int)fread(o, sizeof(Smp), sz / sizeof(Smp), f);
     fclose(f);
     return o;
+}
+static void run_label(const RunE *r, char *o) {   /* nom choisi, sinon date et heure */
+    if (r->name[0]) strcpy(o, r->name); else sprintf(o, "%.10s %.2s:%.2s", r->file, r->file + 11, r->file + 14);
 }
 static int match_split(const Split *a, int i, const Split *b, int nb) {   /* meme appariement que le timer : meme nom le plus proche, sinon meme numero */
     int j, k = -1;
@@ -510,29 +516,65 @@ static int room_seg(const Smp *s, int n, unsigned t0, unsigned t1, int *i0) {   
     while (i + c < n && s[i + c].t <= t1 && s[i + c].stage == st && s[i + c].room == rm) c++;
     return c;
 }
+typedef struct { int mnx, mxx, mnz, mxz; float sc; } View;   /* vue de dessus d'une salle dans le cadre 24..296 x 38..208 */
+static void view_add(View *v, const Smp *s, int n) {
+    int j; for (j = 0; j < n; j++) { v->mnx = min(v->mnx, s[j].x); v->mxx = max(v->mxx, s[j].x); v->mnz = min(v->mnz, s[j].z); v->mxz = max(v->mxz, s[j].z); }
+    v->sc = min(260.0f / max(1, v->mxx - v->mnx), 160.0f / max(1, v->mxz - v->mnz));
+}
+static void draw_path(const View *v, const Smp *s, int n, unsigned t0, unsigned el, unsigned dim, unsigned lit, unsigned dotc) {   /* parcouru jusqu'a el : clair, reste : sombre */
+    int j, dot = -1, x, y;
+    for (j = 0; j < n; j++) {
+        int done = s[j].t - t0 <= el;
+        x = 160 + (int)((s[j].x - (v->mnx + v->mxx) / 2) * v->sc); y = 123 - (int)((s[j].z - (v->mnz + v->mxz) / 2) * v->sc);
+        rect(done ? lit : dim, x, y, 1, 1);
+        if (done) dot = j;
+    }
+    if (dot < 0) return;
+    x = 160 + (int)((s[dot].x - (v->mnx + v->mxx) / 2) * v->sc); y = 123 - (int)((s[dot].z - (v->mnz + v->mxz) / 2) * v->sc);
+    rect(dotc, x - 2, y - 2, 5, 5);
+}
 static void history(HWND game) {
     static RunE r[MAXR]; static Split hs[MAXS], ps[MAXS];
-    char p[MAX_PATH], nm[64], a[24], b[24], c[24], ek[4]; WIN32_FIND_DATAA fd; HANDLE h;
-    int nr = 0, i, sel = 0, top = 0, page = 0, nh = 0, np = 0, run = 1, dirty = 1, best = -1, n, cur_run = 0, ssel = 0;
+    static const int SPD[5] = { 1, 2, 4, 8, 16 };
+    char p[MAX_PATH], nm[64], a[24], b[24], c[24], ek[4], edit[28]; WIN32_FIND_DATAA fd; HANDLE h; FILE *f;
+    int nr = 0, i, sel = 0, top = 0, page = 0, nh = 0, np = 0, run = 1, dirty = 1, best = -1, n, cur_run = 0, ssel = 0, editing = 0, full = 0, spd = 0;
     Smp *ta = 0, *tb = 0; int na = 0, nb = 0, ia = 0, ib = 0, ca = 0, cb = 0, paused = 0; unsigned a0 = 0, a1 = 0, b0 = 0, b1 = 0, el = 0; DWORD last = 0;
     DWORD rp[2] = {0};
     Ov o;
     path(p, "runs\\*.txt");
     if ((h = FindFirstFileA(p, &fd)) != INVALID_HANDLE_VALUE) {
         do if (nr < MAXR && strlen(fd.cFileName) < sizeof r[0].file) {
-            sprintf(nm, "runs\\%s", fd.cFileName);
-            if (read_splits(nm, hs, &n) && n) { strcpy(r[nr].file, fd.cFileName); r[nr].fin = hs[n - 1].t; r[nr].n = n; nr++; }
+            int done; sprintf(nm, "runs\\%s", fd.cFileName);
+            done = read_splits(nm, hs, &n);
+            if (!n) continue;
+            strcpy(r[nr].file, fd.cFileName); r[nr].fin = hs[n - 1].t; r[nr].n = n; r[nr].done = done; r[nr].name[0] = 0;
+            side_path(p, fd.cFileName, ".name");
+            if ((f = fopen(p, "r"))) { if (fgets(nm, sizeof nm, f)) ascii(r[nr].name, nm, sizeof r[nr].name); fclose(f); }
+            nr++;
         } while (FindNextFileA(h, &fd));
         FindClose(h);
     }
     qsort(r, nr, sizeof *r, cmp_run);
-    for (i = 0; i < nr; i++) if (best < 0 || r[i].fin < r[best].fin) best = i;
+    for (i = 0; i < nr; i++) if (r[i].done && (best < 0 || r[i].fin < r[best].fin)) best = i;
     ov_open(&o, game);
     key_hit(hot[A_HIST], 0);   /* la touche qui a ouvert le menu ne le referme pas */
     key_hit(VK_RETURN, 0);
     while (run && ov_pump()) {
-        if (focused()) {
-            int rows = page == 1 ? nh : nr;
+        if (focused() && editing) {   /* nom de la run : lettres, chiffres, espace, tiret */
+            int vk, len = (int)strlen(edit);
+            for (vk = 'A'; vk <= 'Z'; vk++) if (key_hit(vk, 0) && len < 24) { edit[len++] = (char)vk; edit[len] = 0; dirty = 1; }
+            for (vk = '0'; vk <= '9'; vk++) if (key_hit(vk, 0) && len < 24) { edit[len++] = (char)vk; edit[len] = 0; dirty = 1; }
+            for (vk = 0x60; vk <= 0x69; vk++) if (key_hit(vk, 0) && len < 24) { edit[len++] = (char)('0' + vk - 0x60); edit[len] = 0; dirty = 1; }
+            if ((key_hit(VK_SPACE, 0) || key_hit(VK_OEM_MINUS, 0) || key_hit(VK_SUBTRACT, 0)) && len < 24) { edit[len++] = GetAsyncKeyState(VK_SPACE) & 0x8000 ? ' ' : '-'; edit[len] = 0; dirty = 1; }
+            if (key_hit(VK_BACK, &rp[0]) && len) { edit[--len] = 0; dirty = 1; }
+            if (key_hit(VK_ESCAPE, 0)) { editing = 0; dirty = 1; }
+            if (key_hit(VK_RETURN, 0)) {   /* nom vide = retour a la date */
+                side_path(p, r[sel].file, ".name");
+                if (edit[0] && (f = fopen(p, "w"))) { fputs(edit, f); fclose(f); } else if (!edit[0]) DeleteFileA(p);
+                strcpy(r[sel].name, edit); editing = 0; dirty = 1;
+            }
+        } else if (focused()) {
+            int rows = page == 1 ? nh + 1 : nr;   /* page des sections : ligne 0 = run complete */
             if (key_hit(hot[A_HIST], 0) || key_hit(VK_ESCAPE, 0)) run = 0;
             if (page < 2) {
                 if (key_hit(VK_UP, &rp[0]) && sel > 0) { sel--; dirty = 1; }
@@ -540,32 +582,39 @@ static void history(HWND game) {
                 if (key_hit(VK_PRIOR, 0)) { sel = max(0, sel - 18); dirty = 1; }
                 if (key_hit(VK_NEXT, 0)) { sel = max(0, min(rows - 1, sel + 18)); dirty = 1; }
             }
-            if (page == 0 && nr && (key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0))) {
+            if (page == 0 && nr && key_hit('N', 0)) { strcpy(edit, r[sel].name); editing = 1; dirty = 1; }
+            else if (page == 0 && nr && (key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0))) {
                 sprintf(nm, "runs\\%s", r[sel].file); read_splits(nm, hs, &nh);
                 free(ta); ta = load_trk(r[sel].file, &na);
                 free(tb); tb = 0; nb = 0; np = 0;
                 if (best >= 0 && best != sel) { sprintf(nm, "runs\\%s", r[best].file); read_splits(nm, ps, &np); tb = load_trk(r[best].file, &nb); }
                 cur_run = sel; page = 1; sel = 0; top = 0; dirty = 1;
-            } else if (page == 1 && (key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0)) && ta) {   /* rediffusion de la salle */
-                a0 = sel ? hs[sel - 1].t : 0; a1 = hs[sel].t; ca = room_seg(ta, na, a0, a1, &ia);
-                cb = 0;
-                if (tb && np) { int k = match_split(hs, sel, ps, np); b0 = k ? ps[k - 1].t : 0; b1 = ps[k].t; cb = room_seg(tb, nb, b0, b1, &ib); }
+            } else if (page == 1 && (key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0)) && ta) {
+                full = sel == 0; ca = cb = 0;
+                if (full) { a0 = 0; a1 = hs[nh - 1].t; ia = 0; ca = na; }   /* toute la run, salle par salle */
+                else {
+                    int k = sel - 1;
+                    a0 = k ? hs[k - 1].t : 0; a1 = hs[k].t; ca = room_seg(ta, na, a0, a1, &ia);
+                    if (tb && np) { int m = match_split(hs, k, ps, np); b0 = m ? ps[m - 1].t : 0; b1 = ps[m].t; cb = room_seg(tb, nb, b0, b1, &ib); }
+                }
                 if (ca) { ssel = sel; page = 2; el = 0; paused = 0; last = GetTickCount(); dirty = 1; }
             } else if (page == 1 && (key_hit(VK_BACK, 0) | key_hit(VK_LEFT, 0))) { page = 0; sel = cur_run; top = 0; dirty = 1; }
             else if (page == 2) {
                 if (key_hit(VK_BACK, 0) | key_hit(VK_LEFT, 0)) { page = 1; sel = ssel; dirty = 1; }
                 if (key_hit(VK_SPACE, 0)) paused = !paused;
                 if (key_hit('R', 0)) el = 0;
+                if (key_hit(VK_UP, 0) && spd < 4) spd++;
+                if (key_hit(VK_DOWN, 0) && spd > 0) spd--;
             }
         }
-        if (page == 2) {   /* lecture en temps reel (1/60 s de jeu) */
+        if (page == 2) {   /* lecture en temps de jeu (1/60 s), vitesse x1..x16 */
             DWORD now = GetTickCount();
-            if (!paused) el += (now - last) * 60 / 1000;
+            if (!paused) el += (now - last) * 60 * SPD[spd] / 1000;
             last = now; dirty = 1;
-            if (el > max(a1 - a0, cb ? b1 - b0 : 0) + 90) el = 0;   /* en boucle */
+            if (el > max(a1 - a0, cb ? b1 - b0 : 0) + 90) el = full ? a1 - a0 : 0;   /* salle : en boucle ; run complete : s'arrete a la fin */
         }
         if (dirty) {
-            int rows = page == 1 ? nh : nr, vis = 18;
+            int rows = page == 1 ? nh + 1 : nr, vis = 18;
             if (sel < top) top = sel;
             if (sel >= top + vis) top = sel - vis + 1;
             ov_begin(&o);
@@ -574,70 +623,68 @@ static void history(HWND game) {
             if (page == 0) {
                 sprintf(nm, "RUN HISTORY - %d RUN%s", nr, nr == 1 ? "" : "S");
                 text(nm, 24, 14, 0xFFFFFF, 1);
-                text("DATE", 24, 26, 0x808080, 1); text("TIME", 150, 26, 0x808080, 1); text("SPLITS", 210, 26, 0x808080, 1);
-                if (!nr) text("NO FINISHED RUN YET", 24, 40, 0xA0A0A0, 1);
+                text("RUN", 24, 26, 0x808080, 1); text("TIME", 150, 26, 0x808080, 1); text("SPLITS", 210, 26, 0x808080, 1);
+                if (!nr) text("NO RUN YET", 24, 40, 0xA0A0A0, 1);
             } else {
-                n = cur_run;
-                sprintf(nm, "%.10s %.2s:%.2s  -  ", r[n].file, r[n].file + 11, r[n].file + 14);
-                fmt(a, r[n].fin); strcat(nm, a); if (n == best) strcat(nm, "  PB");
+                n = cur_run; run_label(&r[n], nm); strcat(nm, "  -  ");
+                fmt(a, r[n].fin); strcat(nm, a); strcat(nm, n == best ? "  PB" : r[n].done ? "" : "  DNF");
                 text(nm, 24, 14, n == best ? 0x40C8FF : 0xFFFFFF, 1);
             }
-            if (page == 1) { text("SPLIT", 24, 26, 0x808080, 1); text("TIME", 150, 26, 0x808080, 1); text("SEGMENT", 200, 26, 0x808080, 1); text("VS PB", 256, 26, 0x808080, 1); }
-            if (page == 2) {   /* trajet vu de dessus : run (jaune) et PB (gris), point qui avance avec le temps */
-                int mnx = 1 << 30, mxx = -(1 << 30), mnz = 1 << 30, mxz = -(1 << 30), pass, j, ex, ez;
-                float sc;
-                for (pass = 0; pass < 2; pass++) {
-                    const Smp *s = pass ? tb + ib : ta + ia; int cn = pass ? cb : ca;
-                    for (j = 0; j < cn; j++) { mnx = min(mnx, s[j].x); mxx = max(mxx, s[j].x); mnz = min(mnz, s[j].z); mxz = max(mxz, s[j].z); }
-                }
-                ex = max(1, mxx - mnx); ez = max(1, mxz - mnz);
-                sc = min(260.0f / ex, 160.0f / ez);
-                sprintf(nm, "%s  -  ROOM REPLAY", hs[ssel].name); text(nm, 24, 26, 0xFFFFFF, 1);
+            if (page == 1) { text("SECTION", 24, 26, 0x808080, 1); text("TIME", 150, 26, 0x808080, 1); text("SEGMENT", 200, 26, 0x808080, 1); text("VS PB", 256, 26, 0x808080, 1); }
+            if (page == 2) {
+                View v = { 1 << 30, -(1 << 30), 1 << 30, -(1 << 30), 1 };
                 rect(0x000000, 24, 38, 272, 170);
-                for (pass = 1; pass >= 0; pass--) {
-                    const Smp *s = pass ? tb + ib : ta + ia; int cn = pass ? cb : ca, dot = -1;
-                    unsigned t0 = pass ? b0 : a0, dim = pass ? 0x505050 : 0x206060, lit = pass ? 0xA0A0A0 : 0x00FFFF;
-                    for (j = 0; j < cn; j++) {
-                        int x = 160 + (int)((s[j].x - (mnx + mxx) / 2) * sc), y = 123 - (int)((s[j].z - (mnz + mxz) / 2) * sc);
-                        int done = s[j].t - t0 <= el;
-                        rect(done ? lit : dim, x, y, 1, 1);
-                        if (done) dot = j;
-                    }
-                    if (dot >= 0) {
-                        int x = 160 + (int)((s[dot].x - (mnx + mxx) / 2) * sc), y = 123 - (int)((s[dot].z - (mnz + mxz) / 2) * sc);
-                        rect(pass ? 0xFFFFFF : 0x00FFFF, x - 2, y - 2, 5, 5);
-                    }
+                if (full) {   /* salle ou se trouve Jill a ce moment, et la section en cours */
+                    int cpos = 0, s0, s1, k;
+                    while (cpos + 1 < na && ta[cpos + 1].t <= el) cpos++;
+                    for (s0 = cpos; s0 > 0 && ta[s0 - 1].stage == ta[cpos].stage && ta[s0 - 1].room == ta[cpos].room; s0--) ;
+                    for (s1 = cpos; s1 + 1 < na && ta[s1 + 1].stage == ta[cpos].stage && ta[s1 + 1].room == ta[cpos].room; s1++) ;
+                    view_add(&v, ta + s0, s1 - s0 + 1);
+                    draw_path(&v, ta + s0, s1 - s0 + 1, 0, el, 0x206060, 0x00FFFF, 0x00FFFF);
+                    for (k = 0; k < nh - 1 && hs[k].t < el; k++) ;
+                    sprintf(nm, "FULL RUN  -  %s", hs[k].name); text(nm, 24, 26, 0xFFFFFF, 1);
+                } else {   /* une section : run (cyan) contre PB (gris) */
+                    view_add(&v, ta + ia, ca); if (cb) view_add(&v, tb + ib, cb);
+                    if (cb) draw_path(&v, tb + ib, cb, b0, el, 0x505050, 0xA0A0A0, 0xFFFFFF);
+                    draw_path(&v, ta + ia, ca, a0, el, 0x206060, 0x00FFFF, 0x00FFFF);
+                    sprintf(nm, "%s  -  SECTION REPLAY", hs[ssel - 1].name); text(nm, 24, 26, 0xFFFFFF, 1);
                 }
                 fmt(a, min(el, a1 - a0)); sprintf(nm, "RUN %s", a); text(nm, 24, 212, 0x00FFFF, 1);
-                if (cb) { fmt(b, min(el, b1 - b0)); sprintf(nm, "PB %s", b); text(nm, 120, 212, 0xC0C0C0, 1); }
-                else text(tb ? "PB: NOT IN THIS ROOM" : "NO PB PATH TO COMPARE", 120, 212, 0x808080, 1);
-                if (paused) text("PAUSED", 250, 212, 0x8080FF, 1);
+                if (cb) { fmt(b, min(el, b1 - b0)); sprintf(nm, "PB %s", b); text(nm, 110, 212, 0xC0C0C0, 1); }
+                else if (!full) text(tb ? "PB: NOT IN THIS ROOM" : "NO PB PATH", 110, 212, 0x808080, 1);
+                sprintf(nm, paused ? "PAUSED" : "X%d", SPD[spd]); text(nm, 270, 212, paused ? 0x8080FF : 0xA0A0A0, 1);
             }
             for (i = top; page < 2 && i < rows && i < top + vis; i++) {
                 int y = 38 + 10 * (i - top); unsigned col = i == sel ? 0x00FFFF : (i % 2 ? 0xC0C0C0 : 0xFFFFFF);
                 if (i == sel) rect(0x303030, 20, y - 2, 280, 9);
                 if (!page) {
-                    sprintf(nm, "%.10s %.2s:%.2s", r[i].file, r[i].file + 11, r[i].file + 14);
-                    text(nm, 24, y, col, 1); fmt(a, r[i].fin); text(a, 150, y, i == best ? 0x40C8FF : col, 1);
+                    if (editing && i == sel) { sprintf(nm, "%s%s", edit, (GetTickCount() / 400) & 1 ? "_" : ""); text(nm, 24, y, 0x00FFFF, 1); dirty = 1; }
+                    else { run_label(&r[i], nm); text(nm, 24, y, col, 1); }
+                    fmt(a, r[i].fin); text(a, 150, y, i == best ? 0x40C8FF : r[i].done ? col : 0x808080, 1);
                     sprintf(b, "%d", r[i].n); text(b, 210, y, col, 1);
-                    if (i == best) text("PB", 240, y, 0x40C8FF, 1);
+                    if (i == best) text("PB", 240, y, 0x40C8FF, 1); else if (!r[i].done) text("DNF", 240, y, 0x8080FF, 1);
+                } else if (i == 0) {
+                    text(ta ? "FULL RUN" : "FULL RUN (NO PATH SAVED)", 24, y, ta ? col : 0x808080, 1);
+                    fmt(a, hs[nh - 1].t); text(a, 150, y, col, 1);
                 } else {
-                    text(hs[i].name, 24, y, col, 1);
-                    fmt(a, hs[i].t); text(a, 150, y, col, 1);
-                    fmt(b, hs[i].t - (i ? hs[i - 1].t : 0)); text(b, 200, y, col, 1);
+                    int k = i - 1;
+                    text(hs[k].name, 24, y, col, 1);
+                    fmt(a, hs[k].t); text(a, 150, y, col, 1);
+                    fmt(b, hs[k].t - (k ? hs[k - 1].t : 0)); text(b, 200, y, col, 1);
                     if (npb) {
-                        int k = match_split(hs, i, pb, npb), d = (int)hs[i].t - (int)pb[k].t; unsigned ad = (unsigned)abs(d);
+                        int m = match_split(hs, k, pb, npb), d = (int)hs[k].t - (int)pb[m].t; unsigned ad = (unsigned)abs(d);
                         sprintf(c, "%c%u.%02u", d < 0 ? '-' : d ? '+' : ' ', ad / 60, ad % 60 * 100 / 60);
                         text(c, 256, y, d < 0 ? 0x40E040 : d ? 0x4040E8 : 0xC0C0C0, 1);
                     }
                 }
             }
-            if (page == 2) sprintf(nm, "SPACE PAUSE  R RESTART  LEFT BACK  %s/ESC CLOSE", ek);
-            else if (page == 1) sprintf(nm, ta ? "ENTER REPLAY ROOM  LEFT BACK  %s/ESC CLOSE" : "UP/DOWN SCROLL  LEFT BACK  %s/ESC CLOSE", ek);
-            else sprintf(nm, "UP/DOWN SELECT  ENTER SPLITS  %s/ESC CLOSE", ek);
+            if (editing) sprintf(nm, "TYPE A NAME  ENTER SAVE  ESC CANCEL  (EMPTY = DATE)");
+            else if (page == 2) sprintf(nm, "SPACE PAUSE  R RESTART  UP/DOWN SPEED  LEFT BACK  %s/ESC CLOSE", ek);
+            else if (page == 1) sprintf(nm, ta ? "ENTER REPLAY  LEFT BACK  %s/ESC CLOSE" : "UP/DOWN SCROLL  LEFT BACK  %s/ESC CLOSE", ek);
+            else sprintf(nm, "ENTER OPEN  N RENAME  %s/ESC CLOSE", ek);
             text(nm, 160 - (int)strlen(nm) * 2, 224, 0xA0A0A0, 1);
             ov_end(&o);
-            dirty = 0;
+            if (!editing && page < 2) dirty = 0;
         }
         Sleep(15);
     }
@@ -808,16 +855,18 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
     }
 
     if (HP == 65516 || OLDRM == 0xFF || OLDCAM == 0xFF || (focused() && (GetAsyncKeyState(VK_F9) & 0x8000))) {   /* retour au menu (F9) / nouvelle partie : reset auto */
+        if (running && full_run && ncur) save_run(0);   /* run abandonnee (F9, titre, game over) : gardee dans l'historique */
         running = 0; finished = 0; ncur = 0; idx = 0; offset = 0;
     }
     if (!running && !finished && ROOM == 13 && CAM == 11 && (st & 0x8000000)) {        /* depart officiel */
-        running = 1; full_run = 1; visible = 1; offset = 0; ncur = 0; idx = 0; nrec = 0;
+        running = 1; full_run = 1; visible = 1; offset = 0; ncur = 0; idx = 0; nrec = 0; GetLocalTime(&run_start);
         if (g_base) { *(int *)(g_base + 0x701154) = lay[E_VIE].on || lay[E_BOSS].on ? 2 : 0; g_base[0x96A039] = 1; }   /* SRT selon le choix d'avant la run, touches allumees, FPS laisses tels quels */
     }
 
     if (focused() && hot[A_TIMER] && (GetAsyncKeyState(hot[A_TIMER]) & 0x8000)) {
         if (!tdown) tdown = GetTickCount();
         else if (tdown != 1 && GetTickCount() - tdown >= 1000) {   /* reset manuel : repart d'ici, hors comparaison */
+            if (running && full_run && ncur) save_run(0);
             running = 1; finished = 0; full_run = 0; visible = 1; offset = igt; ncur = 0; tdown = 1;
         }
     } else if (tdown) {
@@ -833,7 +882,7 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
     }
     if (running && ROOM == 14 && OLDRM == 15 && CAM == 2 && (st & 0x4000) && total != last_total) {   /* fin */
         add_split("FIN", t); running = 0; finished = 1;
-        if (full_run) save_run();
+        if (full_run) save_run(1);
         if (full_run && (!pb_fin || t < pb[npb - 1].t)) save_pb(1);
     }
     last_pos = pos; last_total = total;
