@@ -9,6 +9,9 @@ This repository only contains the mod files. You need your own copy of the game.
 - Classic REbirth for RE3 **1.0.3**: download it from classicrebirth.com and leave the zip (`re3cr-....zip`) in your Downloads folder. The installer takes `ddraw.dll` from it (REbirth is not redistributed here).
 
 ## Install
+**Easiest:** download `RE3-Speedrun-x.y.z-Setup.exe` from [Releases](https://github.com/bluefeyz/RE3-Speedrun-bluefeyz/releases/latest), close the game and run it, then go to step 3.
+
+Or by hand:
 1. Download this repository (green **Code** button > **Download ZIP**) and unzip it.
 2. Close the game, then double-click **`Install RE3 Speedrun.bat`**.
 3. Pick your RE3 folder and click **Install**.
