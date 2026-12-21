@@ -119,6 +119,18 @@ static void rec_add(unsigned t) {
    puis n entites (table 0xA621E4, case 0 = Jill) : u8 case, u8 type, u8 anim (+0xC8), u8 image (+0xC9),
    s16 angle (+0x6E), s16 x, y, z (+0x34/38/3C), s16 PV (+0xCC). En-tete du fichier : "RPL1". */
 static unsigned char *rpl; static int nrpl, caprpl;
+/* touches exactes (runs\*.ilog, "INP2") : une entree a chaque lecture de la manette par le jeu : u32 temps de jeu, u16 touches, u16 libre, u32 0xA61CA0, u32 0xA6737C. */
+typedef struct { unsigned t; unsigned short pad, spare; unsigned state, state2; } Inp;   /* state = 0xA61CA0, state2 = 0xA6737C : phase du jeu (scene, porte, chargement) */
+static Inp *ilog; static int nilog, capilog;
+static void inp_add(unsigned t, unsigned short pad) {   /* + phase du jeu, pour recaler la relecture apres une scene ou un chargement */
+    if (capilog < 0) return;
+    if (nilog == capilog) {
+        Inp *n2 = capilog < (1 << 22) ? (Inp *)realloc(ilog, sizeof(Inp) * (capilog ? capilog * 2 : 65536)) : 0;
+        if (!n2) { capilog = -1; return; }   /* plus de place : la relecture exacte s'arrete la */
+        ilog = n2; capilog = capilog ? capilog * 2 : 65536;
+    }
+    ilog[nilog].t = t; ilog[nilog].pad = pad; ilog[nilog].spare = 0; ilog[nilog].state = STATE; ilog[nilog].state2 = U32(0xA6737C); nilog++;
+}
 static void rpl_put(const void *d, int n) {
     if (nrpl + n > caprpl) {
         int nc = caprpl ? caprpl * 2 : 1 << 20; unsigned char *n2;
@@ -149,7 +161,7 @@ static void rpl_add(unsigned t) {
 
 /* etat de la partie a chaque porte (runs\*.rst) pour relancer une salle a l'identique dans le moteur :
    le jeu appelle 0x42E700 (depuis 0x42E21B) pour passer une porte ; on s'intercale juste avant.
-   Bloc : "DOOR", u32 t, 16 octets de la fiche de porte ([0xA61CD8] : x, y, z, angle, stage, salle, camera, ?, modele de porte...), u16 hasard (0x51F19C),
+   Bloc : "DOOR" (ou "STRT" au depart de la run), u32 t, 16 octets de la fiche de porte ([0xA61CD8] : x, y, z, angle, stage, salle, camera, ?, modele de porte...), u16 hasard (0x51F19C),
    puis la zone 0xA60000-0xA6FFFF codee en XOR avec la photo precedente : suites (u16 zeros, u16 n, n octets). */
 #define SNAP_A 0xA60000
 #define SNAP_N 0x10000
@@ -164,12 +176,37 @@ static void rst_put(const void *d, int n) {
     }
     memcpy(rst + nrst, d, n); nrst += n;
 }
-static void door_snapshot(void) {
+/* etat complet des monstres (runs\*.mon) au 1er instant jouable de chaque salle : le jeu les cree au chargement avec son hasard,
+   la relecture les remet tels quels. Bloc : "MONS", u32 t, u16 hasard, u16 n (portes passees : 0 = depart), u8 stage, u8 salle, u8 nb,
+   puis nb fois : u8 case, MON_SZ octets de la fiche de l'entite. */
+#define MON_SZ 0x400   /* zombie : fiches espacees de 0xA10 ; la copie s'arrete avant la fiche suivante */
+static unsigned char *mon; static int nmon, capmon, mon_wait, mon_door, mon_from;   /* mon_from : salle quittee (la porte appelle avant le changement de salle) */
+static void mon_put(const void *d, int n) {
+    if (capmon < 0) return;
+    if (nmon + n > capmon) {
+        int nc = capmon ? capmon * 2 : 1 << 18; unsigned char *n2;
+        while (nc < nmon + n) nc *= 2;
+        if (nc > 32 << 20 || !(n2 = (unsigned char *)realloc(mon, nc))) { capmon = -1; return; }
+        mon = n2; capmon = nc;
+    }
+    memcpy(mon + nmon, d, n); nmon += n;
+}
+static void mons_snapshot(void) {
+    unsigned char hd[15], **tab = (unsigned char **)0xA621E4, **end = *(unsigned char ***)0xA6228C; int k, nb = 0;
+    for (k = 1; tab + k < end && k < 40; k++) if (tab[k]) nb++;
+    memcpy(hd, "MONS", 4); memcpy(hd + 4, &cur_t, 4); memcpy(hd + 8, (void *)0x51F19C, 2); memcpy(hd + 10, &mon_door, 2);
+    hd[12] = (unsigned char)STAGE; hd[13] = ROOM; hd[14] = (unsigned char)nb;
+    mon_put(hd, 15);
+    for (k = 1; tab + k < end && k < 40; k++) if (tab[k]) { unsigned char c = (unsigned char)k; mon_put(&c, 1); mon_put(tab[k], MON_SZ); }
+}
+static void door_snapshot(const char *tag) {   /* tag "DOOR" (porte) ou "STRT" (depart de la run) */
     static unsigned char x[SNAP_N]; unsigned char hd[26], *cur = (unsigned char *)SNAP_A, *door = *(unsigned char **)0xA61CD8; int i, j;
     if (!rst_on || caprst < 0) return;
+    if (tag[0] == 'S') mon_door = 0; else mon_door++;
+    mon_wait = 1; mon_from = tag[0] == 'S' ? -1 : (STAGE << 8 | ROOM);   /* etat des monstres au 1er instant jouable de la salle qui suit */
     if (!snap_prev && !(snap_prev = (unsigned char *)calloc(1, SNAP_N))) return;
-    memcpy(hd, "DOOR", 4); memcpy(hd + 4, &cur_t, 4);
-    if (door) memcpy(hd + 8, door, 16); else memset(hd + 8, 0, 16);
+    memcpy(hd, tag, 4); memcpy(hd + 4, &cur_t, 4);
+    if (door && tag[0] == 'D') memcpy(hd + 8, door, 16); else memset(hd + 8, 0, 16);
     memcpy(hd + 24, (void *)0x51F19C, 2);
     rst_put(hd, 26);
     for (i = 0; i < SNAP_N; i++) x[i] = cur[i] ^ snap_prev[i];
@@ -182,16 +219,23 @@ static void door_snapshot(void) {
     }
 }
 static void side_path(char *out, const char *txt, const char *ext);
-/* ---------- relecture dans le moteur : a une porte, on remet l'etat enregistre et on force la salle, puis on rejoue les touches ---------- */
-static unsigned char rp_snap[SNAP_N], rp_doorrec[16];
-static unsigned *rp_t, rp_t0, rp_tend; static unsigned short *rp_pad; static short (*rp_xz)[2];
-static int rp_n, rp_on, rp_pending, rp_lag, rp_mode = 3;   /* rp_lag : decalage (1/60 s) entre le temps de jeu et la trame lue */
-static unsigned char *rp_rst; static long rp_rstn; static int rp_blk;   /* fichier .rst charge et bloc suivant */
+/* ---------- relecture dans le moteur, par la demo du jeu (celle du titre) ----------
+   Le titre lance une demo ainsi (0x4546E4) : [0xA5DC08] = donnees, [0xA61C95] = 3, tache 1 = 0x431C30, drapeau 0x10000000.
+   Donnees (lues en 0x42E930) : 0x708 octets copies en 0xA67378 (fin du bloc de sauvegarde), puis Jill : x, y, z, angle (+0x708..+0x70E),
+   PV (+0x710), arme (+0x712), hasard (+0x714), +0x718, nombre de trames (+0x71A), touches (+0x71C). La partie demarre direct dans la salle.
+   Les touches viennent de nous (temps de jeu -> trame du .rpl) ; a chaque porte, on remet l'etat enregistre. A la fin, le jeu revient
+   seul au titre (etat 2 de 0xA5DC0E : fondu), et on rouvre l'historique. */
+static unsigned char rp_snap[SNAP_N], rp_doorrec[16], rp_demo[0x2000];
+static unsigned *rp_t, rp_t0, rp_tend, rp_tstart; static unsigned short *rp_pad; static short (*rp_xz)[2];
+static int rp_n, rp_on, rp_sync, rp_back, rp_lag; static Inp *rp_in; static int rp_nin, rp_ii; static unsigned char *rp_raw; static long *rp_off;   /* .rpl entier et debut de chaque trame (entites) */   /* touches exactes (.ilog) et prochaine entree */   /* rp_back : rouvrir l'historique au retour au titre */
+static unsigned char *rp_rst; static long rp_rstn, rp_next;
 static unsigned short rp_rng; static FILE *rp_log;
+static unsigned char *rp_mon; static long rp_monn; static int rp_monwait, rp_mondoor;   /* .mon de la run ; salle attendue (portes passees) */
 static unsigned rp_igt(void) { return (STATE & 0x4000) ? TOTAL : CURR - SAVE + TOTAL; }
-static long rp_block(long o) {   /* applique un bloc du .rst a rp_snap ; renvoie la position du bloc suivant, -1 si fini */
+static long rp_block(long o, int *start) {   /* applique un bloc du .rst a rp_snap ; renvoie la position du bloc suivant, -1 si fini */
     int i = 0; unsigned short z, n;
-    if (o + 26 > rp_rstn || memcmp(rp_rst + o, "DOOR", 4)) return -1;
+    if (o + 26 > rp_rstn || (memcmp(rp_rst + o, "DOOR", 4) && memcmp(rp_rst + o, "STRT", 4))) return -1;
+    *start = rp_rst[o] == 'S';
     memcpy(&rp_t0, rp_rst + o + 4, 4); memcpy(rp_doorrec, rp_rst + o + 8, 16); memcpy(&rp_rng, rp_rst + o + 24, 2); o += 26;
     while (i < SNAP_N) {
         if (o + 4 > rp_rstn) return -1;
@@ -201,85 +245,244 @@ static long rp_block(long o) {   /* applique un bloc du .rst a rp_snap ; renvoie
     }
     return o;
 }
-static long rp_next = 4;   /* position du prochain bloc dans rp_rst */
-static void rp_stop(void) { rp_on = rp_pending = 0; if (rp_log) { fclose(rp_log); rp_log = 0; } }
-static int replay_start(const char *txt, int door) {   /* runs\<txt> : relance la porte numero door (0 = premiere) */
-    char p[MAX_PATH]; FILE *f; long sz; unsigned char *b; long o; int i;
-    rp_stop(); free(rp_rst); rp_rst = 0; free(rp_t); free(rp_pad); free(rp_xz); rp_t = 0; rp_pad = 0; rp_xz = 0; rp_n = 0;
+#define SN(a) (rp_snap + ((a) - SNAP_A))
+static void rp_demo_build(int start) {   /* donnees de demo : l'etat de la salle ou commence la relecture */
+    unsigned char *d = rp_demo; short v;
+    memset(d, 0, sizeof rp_demo);
+    memcpy(d, SN(0xA67378), 0x708);
+    memcpy(d + 0x710, SN(0xA620E0), 2); d[0x712] = *SN(0xA6205E); memcpy(d + 0x714, &rp_rng, 2); memcpy(d + 0x718, SN(0xA673D2), 2);
+    if (start) {   /* debut de la run : Jill la ou elle etait */
+        v = (short)*(int *)SN(0xA62048); memcpy(d + 0x708, &v, 2); v = (short)*(int *)SN(0xA6204C); memcpy(d + 0x70A, &v, 2);
+        v = (short)*(int *)SN(0xA62050); memcpy(d + 0x70C, &v, 2); memcpy(d + 0x70E, SN(0xA62082), 2);
+    } else {   /* derriere la porte : meme calcul que le jeu (0x42E7C7..0x42E875) */
+        unsigned short st = d[0x4E] | d[0x4F] << 8, rm = d[0x50] | d[0x51] << 8, prev = (unsigned short)(((st + 1) << 8) + rm);
+        memcpy(d + 0x54, &prev, 2);
+        d[0x50] = rp_doorrec[9]; d[0x51] = 0; d[0x52] = rp_doorrec[10]; d[0x53] = 0; d[0x4E] = rp_doorrec[8] % 9; d[0x4F] = 0;
+        memcpy(d + 0x708, rp_doorrec, 8);   /* x, y, z, angle */
+    }
+}
+static void rp_puppet(void) {   /* recale chaque monstre sur la trame enregistree a ce temps de jeu (position, angle, PV) */
+    unsigned igt = rp_igt(); int lo = 0, hi = rp_n - 1, m, k; unsigned char *f, **tab = (unsigned char **)0xA621E4, **end = *(unsigned char ***)0xA6228C;
+    if (!rp_raw || !rp_n || (STATE & 0x10000)) return;   /* pas pendant une scene */
+    while (lo < hi) { m = (lo + hi + 1) / 2; if (rp_t[m] <= igt) lo = m; else hi = m - 1; }
+    if (rp_t[lo] != igt) return;   /* pas de trame a ce temps exact : on laisse le jeu */
+    f = rp_raw + rp_off[lo];
+    if (f[8] != (unsigned char)STAGE || f[9] != ROOM) return;   /* autre salle : rien a recaler */
+    for (k = 0; k < f[10]; k++) {
+        unsigned char *e = f + 11 + k * 14, *b; short v;
+        if (!e[0] || tab + e[0] >= end || !(b = tab[e[0]]) || b[0x4A] != e[1]) continue;   /* Jill (case 0) : le jeu la deplace lui-meme (changements de camera) ; entite absente ou d'un autre type */
+        memcpy(&v, e + 6, 2); *(int *)(b + 0x34) = v; *(short *)(b + 0x40) = v;
+        memcpy(&v, e + 8, 2); *(int *)(b + 0x38) = v; *(short *)(b + 0x42) = v;
+        memcpy(&v, e + 10, 2); *(int *)(b + 0x3C) = v; *(short *)(b + 0x44) = v;
+        memcpy(b + 0x6E, e + 4, 2); memcpy(b + 0xCC, e + 12, 2);
+    }
+}
+#define RP_PHASE(s, s2) (((s) & 0x01C10000u) | ((s2) & 0x800u))   /* scene, porte, changement de salle ; attente de porte */
+static void rp_seek(unsigned t) { for (rp_ii = 0; rp_ii < rp_nin && rp_in[rp_ii].t < t; rp_ii++) ; }   /* 1re lecture de manette enregistree a partir de t */
+static int rp_mon_apply(void) {   /* 1er instant jouable d'une salle : monstres et hasard comme dans la run, temps et touches recales */
+    long o = 4; unsigned short n; unsigned t; int k, nb;
+    unsigned char **tab = (unsigned char **)0xA621E4, **end = *(unsigned char ***)0xA6228C;
+    while (rp_mon && o + 15 <= rp_monn && !memcmp(rp_mon + o, "MONS", 4)) {
+        memcpy(&n, rp_mon + o + 10, 2); nb = rp_mon[o + 14];
+        if (o + 15 + (long)nb * (1 + MON_SZ) > rp_monn) return 0;
+        if (n == rp_mondoor && rp_mon[o + 12] == (unsigned char)STAGE && rp_mon[o + 13] == ROOM) break;
+        o += 15 + (long)nb * (1 + MON_SZ);
+    }
+    if (!rp_mon || o + 15 > rp_monn || memcmp(rp_mon + o, "MONS", 4)) return 0;
+    memcpy(&t, rp_mon + o + 4, 4); memcpy((void *)0x51F19C, rp_mon + o + 8, 2);
+    for (k = 0; k < nb; k++) {
+        unsigned char *r = rp_mon + o + 15 + k * (1 + MON_SZ), *b, **q; int j, sl = r[0], lim = MON_SZ;
+        if (tab + sl >= end || !(b = tab[sl]) || b[0x4A] != r[1 + 0x4A]) continue;   /* absent ou d'un autre type : on laisse */
+        for (q = tab; q < end; q++) if (*q > b && *q - b < lim) lim = (int)(*q - b);   /* jamais sur la fiche voisine */
+        for (j = 0; j + 4 <= lim; j += 4) {   /* tout sauf les pointeurs (adresses propres a cette partie) */
+            unsigned a, v; memcpy(&a, b + j, 4); memcpy(&v, r + 1 + j, 4);
+            if ((a >= 0x400000 && a < 0x4000000) || (v >= 0x400000 && v < 0x4000000)) continue;
+            memcpy(b + j, &v, 4);
+        }
+    }
+    if (!rp_sync) { SAVE = CURR + TOTAL - t; rp_seek(t); }   /* le chargement a dure plus ou moins longtemps : on se recale ici */
+    if (rp_log) fprintf(rp_log, "MONS t=%u door %u room %u nb %d\n", t, n, ROOM, nb);
+    return 1;
+}
+/* En demo, le jeu remet le hasard (0x51F19C) et 0xA673D2 aux valeurs des donnees de demo a chaque chargement de salle :
+   pendant une relecture on neutralise ces ecritures (la relecture remet elle-meme le hasard exact de la run). Remis a la fin. */
+static void rp_demo_patch(int on) {
+    static const unsigned at[10] = { 0x42D457, 0x42E608, 0x42E6D1, 0x46BAB8, 0x46BAF9, 0x42D45D, 0x42E60E, 0x42E6D7, 0x46BABE, 0x46BAFF };
+    static const unsigned char rng[6] = { 0x89, 0x0D, 0x9C, 0xF1, 0x51, 0x00 }, w2[7] = { 0x66, 0x89, 0x15, 0xD2, 0x73, 0xA6, 0x00 };
+    static int done; int i;
+    if (on == done) return;
+    for (i = 0; i < 10; i++) {
+        unsigned char *p = (unsigned char *)at[i]; const unsigned char *orig = i < 5 ? rng : w2; int n = i < 5 ? 6 : 7; DWORD old;
+        if (memcmp(p, on ? orig : (const unsigned char *)"\x90\x90\x90\x90\x90\x90\x90", n)) continue;   /* code inattendu : on n'y touche pas */
+        VirtualProtect(p, n, PAGE_EXECUTE_READWRITE, &old);
+        if (on) memset(p, 0x90, n); else memcpy(p, orig, n);
+        VirtualProtect(p, n, old, &old); FlushInstructionCache(GetCurrentProcess(), p, n);
+    }
+    done = on;
+}
+static void rp_stop(void) { rp_demo_patch(0); rp_on = 0; if (rp_log) { fclose(rp_log); rp_log = 0; } }
+static int replay_load(const char *txt, int door) {   /* runs\<txt> : prepare la relecture depuis la porte door (-1 : debut de la run) */
+    char p[MAX_PATH]; FILE *f; long sz, o; unsigned char *b; int k = -1, st = 0, i;
+    rp_stop(); free(rp_rst); rp_rst = 0; free(rp_t); free(rp_pad); free(rp_xz); rp_t = 0; rp_pad = 0; rp_xz = 0; rp_n = 0; free(rp_in); rp_in = 0; rp_nin = 0; free(rp_raw); rp_raw = 0; free(rp_off); rp_off = 0;
     side_path(p, txt, ".rst");
     if (!(f = fopen(p, "rb"))) return 0;
     fseek(f, 0, SEEK_END); rp_rstn = ftell(f); fseek(f, 0, SEEK_SET);
-    if (!(rp_rst = (unsigned char *)malloc(rp_rstn)) || fread(rp_rst, 1, rp_rstn, f) != (size_t)rp_rstn || rp_rstn < 4 || memcmp(rp_rst, "RST2", 4)) { fclose(f); return 0; }   /* RST1 (fiche de porte trop courte) : pas relisible */
+    if (rp_rstn < 4 || !(rp_rst = (unsigned char *)malloc(rp_rstn)) || fread(rp_rst, 1, rp_rstn, f) != (size_t)rp_rstn || memcmp(rp_rst, "RST2", 4)) { fclose(f); return 0; }
     fclose(f);
     memset(rp_snap, 0, SNAP_N); o = 4;
-    for (i = 0; i <= door; i++) { rp_next = o; if ((o = rp_block(o)) < 0) return 0; }
-    rp_next = o; rp_blk = door + 1;
+    if (door < 0) { if ((o = rp_block(o, &st)) < 0 || !st) return 0; }   /* debut de run : bloc STRT (runs depuis 1.0.4) */
+    else while (k < door) { if ((o = rp_block(o, &st)) < 0) return 0; if (!st) k++; }
+    rp_next = o;
     side_path(p, txt, ".rpl");
     if (!(f = fopen(p, "rb"))) return 0;
     fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
-    b = (unsigned char *)malloc(sz);
-    if (!b || fread(b, 1, sz, f) != (size_t)sz || sz < 4 || memcmp(b, "RPL1", 4)) { fclose(f); free(b); return 0; }
+    b = sz >= 4 ? (unsigned char *)malloc(sz) : 0;
+    if (!b || fread(b, 1, sz, f) != (size_t)sz || memcmp(b, "RPL1", 4)) { fclose(f); free(b); return 0; }
     fclose(f);
-    rp_t = (unsigned *)malloc(sz / 11 * 4); rp_pad = (unsigned short *)malloc(sz / 11 * 2); rp_xz = (short (*)[2])malloc(sz / 11 * 4);
-    for (o = 4; rp_t && rp_pad && rp_xz && o + 11 <= sz; ) {
+    rp_t = (unsigned *)malloc(sz / 11 * 4); rp_pad = (unsigned short *)malloc(sz / 11 * 2); rp_xz = (short (*)[2])malloc(sz / 11 * 4); rp_off = (long *)malloc(sz / 11 * sizeof(long));
+    for (o = 4; rp_t && rp_pad && rp_xz && rp_off && o + 11 <= sz; ) {
         unsigned char ne = b[o + 10];
-        memcpy(&rp_t[rp_n], b + o, 4); memcpy(&rp_pad[rp_n], b + o + 4, 2); rp_xz[rp_n][0] = rp_xz[rp_n][1] = 0;
+        if (o + 11 + ne * 14 > sz) break;   /* trame coupee (fichier abime) : on s'arrete la */
+        rp_off[rp_n] = o; memcpy(&rp_t[rp_n], b + o, 4); memcpy(&rp_pad[rp_n], b + o + 4, 2); rp_xz[rp_n][0] = rp_xz[rp_n][1] = 0;
         if (ne && b[o + 11] == 0) { memcpy(&rp_xz[rp_n][0], b + o + 11 + 6, 2); memcpy(&rp_xz[rp_n][1], b + o + 11 + 10, 2); }
         rp_n++; o += 11 + ne * 14;
     }
-    free(b);
-    rp_tend = rp_n ? rp_t[rp_n - 1] : 0;
-    /* demande de porte, comme le fait le jeu (0x45F290) : la salle se charge a l'image suivante */
-    U8(0xA5DBC0) = 1; *(unsigned char **)0xA61CD8 = rp_doorrec; U32(0xA61FF0) |= 0xFF000000;
-    rp_pending = 1;
-    path(p, "replay_log.txt"); rp_log = fopen(p, "w"); if (rp_log) setvbuf(rp_log, 0, _IONBF, 0);
+    rp_raw = b;   /* garde pour recaler les entites a chaque image */
+    if (!rp_n) return 0;
+    rp_tend = rp_t[rp_n - 1];
+    rp_tstart = rp_t0;   /* derriere une porte : on part de l'image juste avant le 1er pas de Jill (pendant l'animation de porte, les touches tenues ne font rien) */
+    if (door >= 0) {
+        short dx = (short)(rp_doorrec[0] | rp_doorrec[1] << 8), dz = (short)(rp_doorrec[4] | rp_doorrec[5] << 8);
+        for (i = 0; i < rp_n && !(rp_t[i] >= rp_t0 && rp_xz[i][0] == dx && rp_xz[i][1] == dz); i++) ;   /* Jill arrivee derriere la porte */
+        while (i + 1 < rp_n && rp_xz[i + 1][0] == dx && rp_xz[i + 1][1] == dz) i++;                     /* ... jusqu'a ce qu'elle bouge */
+        if (i < rp_n) rp_tstart = rp_t[i];
+    }
+    side_path(p, txt, ".ilog");   /* touches exactes (runs depuis 1.0.4) ; sinon touches du .rpl selon le temps de jeu */
+    if ((f = fopen(p, "rb"))) {
+        char m[4];
+        fseek(f, 0, SEEK_END); sz = ftell(f) - 4; fseek(f, 0, SEEK_SET);
+        if (sz > 0 && fread(m, 1, 4, f) == 4 && !memcmp(m, "INP2", 4) && (rp_in = (Inp *)malloc(sz))) rp_nin = (int)fread(rp_in, sizeof(Inp), sz / sizeof(Inp), f);
+        fclose(f);
+    }
+    free(rp_mon); rp_mon = 0; rp_monn = 0;
+    side_path(p, txt, ".mon");   /* etat des monstres (runs depuis 1.0.4) */
+    if ((f = fopen(p, "rb"))) {
+        fseek(f, 0, SEEK_END); rp_monn = ftell(f); fseek(f, 0, SEEK_SET);
+        if (rp_monn < 4 || !(rp_mon = (unsigned char *)malloc(rp_monn)) || fread(rp_mon, 1, rp_monn, f) != (size_t)rp_monn || memcmp(rp_mon, "MON1", 4)) { free(rp_mon); rp_mon = 0; rp_monn = 0; }
+        fclose(f);
+    }
+    rp_mondoor = door < 0 ? 0 : door + 1; rp_monwait = 1;
+    rp_demo_build(door < 0);
     return 1;
 }
-static int rp_door_hook(void) {   /* appele a chaque porte : en relecture, remet l'etat de la porte suivante enregistree */
-    unsigned t;
-    if (!rp_pending && !rp_on) return 0;
-    if (!rp_pending) { if ((rp_next = rp_block(rp_next)) < 0) { rp_stop(); return 0; } rp_blk++; }   /* porte suivante de la run */
-    if (rp_mode & 1) memcpy((void *)0xA67178, rp_snap + (0xA67178 - SNAP_A), 0x908);   /* bloc de sauvegarde (meme copie que le chargement d'une partie, 0x4507C3) */
-    if (rp_mode & 2) memcpy((void *)0xA620E0, rp_snap + (0xA620E0 - SNAP_A), 2);       /* PV de Jill */
-    memcpy((void *)0x51F19C, &rp_rng, 2);
-    t = rp_t0; SAVE = CURR + TOTAL - t;   /* temps de jeu remis a celui de l'enregistrement */
+static void rp_notext(void) { U8(0xA67CDB) = 0; ((void (*)(void))0x42D310)(); }   /* remplace 0x431C30 (speech d'intro, 3 x 3 s) : meme fin de tache, sans texte */
+static void replay_go(void) {   /* depuis le titre : lance la demo du jeu avec nos donnees */
+    rp_demo_patch(1); memcpy((void *)0x51F19C, rp_demo + 0x714, 2); U16(0xA673D2) = (unsigned short)(rp_demo[0x718] | rp_demo[0x719] << 8);
+    *(unsigned char **)0xA5DC08 = rp_demo; U8(0xA6205E) = rp_demo[0x712];
+    U8(0xA5DC0E) = 0; U32(0xA5DC10) = 0; U8(0xA61C95) = 3;
+    ((void (*)(int, void *))0x42D2D0)(1, (void *)rp_notext);
+    U32(0xA61CA0) = (U32(0xA61CA0) & ~0x1000u) | 0x10000000;
+    U8(0xA449E0) = 4;   /* le titre attend la fin de la demo */
+    rp_on = 1; rp_sync = 1;
+}
+static void replay_end(void) {   /* fondu puis retour au titre, comme a la fin d'une demo */
+    if (!rp_on) return;
+    rp_stop(); U8(0xA5DC0E) = 2; rp_back = 1;
+}
+static int rp_door_hook(void) {   /* a chaque porte : on remet l'etat de la porte suivante enregistree */
+    int st;
+    if (!rp_on) return 0;
+    do if ((rp_next = rp_block(rp_next, &st)) < 0) { replay_end(); return 0; } while (st);
+    if (rp_log) {   /* diagnostic : zones de 0xA60000-0xA6FFFF qui different de la run a cette porte */
+        const unsigned char *live = (const unsigned char *)SNAP_A; int i = 0, n = 0;
+        while (i < SNAP_N && n < 400) {
+            int j; if (live[i] == rp_snap[i]) { i++; continue; }
+            for (j = i; j < SNAP_N && j < i + 16 && live[j] != rp_snap[j]; j++) ;
+            fprintf(rp_log, "DIFF %06X len %d live", SNAP_A + i, j - i);
+            { int k; for (k = i; k < j && k < i + 8; k++) fprintf(rp_log, " %02X", live[k]); fprintf(rp_log, " rec"); for (k = i; k < j && k < i + 8; k++) fprintf(rp_log, " %02X", rp_snap[k]); }
+            fprintf(rp_log, "\n"); i = j + 1; n++;
+        }
+    }
+    memcpy((void *)0xA67178, SN(0xA67178), 0x908);   /* bloc de sauvegarde */
+    memcpy((void *)0xA620E0, SN(0xA620E0), 2);       /* PV de Jill */
+    memcpy((void *)0x51F19C, &rp_rng, 2); memcpy(rp_demo + 0x714, &rp_rng, 2);   /* la demo remet aussi ce hasard a la porte */
+    SAVE = CURR + TOTAL - rp_t0;   /* temps de jeu remis a celui de l'enregistrement */
+    rp_mondoor++; rp_monwait = 1;
+    rp_seek(rp_t0);
     *(unsigned char **)0xA61CD8 = rp_doorrec;
-    rp_pending = 0; rp_on = 1;
-    if (rp_log) fprintf(rp_log, "DOOR %d t=%u room=%u stage=%u\n", rp_blk, t, rp_doorrec[9], rp_doorrec[8] % 9);
+    if (rp_log) fprintf(rp_log, "DOOR t=%u room=%u stage=%u\n", rp_t0, rp_doorrec[9], rp_doorrec[8] % 9);
     return 1;
 }
 static unsigned __cdecl rp_padval(void) {   /* touches de la trame enregistree pour le temps de jeu actuel */
-    unsigned igt = rp_igt() + rp_lag; int lo = 0, hi = rp_n - 1, m;
-    if (!rp_n) return 0;
-    if (igt > rp_tend) { rp_stop(); return 0; }
+    unsigned igt; int lo = 0, hi = rp_n - 1, m;
+    if (rp_sync) { if (!(STATE & 0x8000000)) return 0; SAVE = CURR + TOTAL - rp_tstart; rp_seek(rp_tstart); rp_sync = 0; if (!rp_mon) memcpy((void *)0x51F19C, rp_demo + 0x714, 2); }   /* 1re image jouable ; hasard du depart (sinon : celui du .mon) */   /* 1re image jouable */
+    igt = rp_igt() + rp_lag;
+    if (igt > rp_tend || (rp_nin && rp_ii >= rp_nin)) { replay_end(); return 0; }
+    if (rp_nin) {   /* touches exactes : la meme suite de lectures que pendant la run, recalee sur la phase du jeu */
+        unsigned ph = RP_PHASE(STATE, U32(0xA6737C)); int j;
+        if (ph != RP_PHASE(rp_in[rp_ii].state, rp_in[rp_ii].state2)) {   /* scene ou chargement plus court/long qu'a l'enregistrement */
+            for (j = rp_ii; j < rp_nin && j < rp_ii + 900 && RP_PHASE(rp_in[j].state, rp_in[j].state2) != ph; j++) ;
+            if (j < rp_nin && j < rp_ii + 900) rp_ii = j;   /* la run est passee dans cette phase plus loin : on y va */
+            else { if (rp_log) fprintf(rp_log, "%u hold %08X\n", igt, ph); return 0; }   /* sinon on attend que le jeu la rattrape */
+        }
+        if (rp_log) fprintf(rp_log, "%u %u %04X jill %d %d ph %08X\n", igt, rp_in[rp_ii].t, rp_in[rp_ii].pad, *(int *)0xA62048, *(int *)0xA62050, ph);
+        return rp_in[rp_ii++].pad;
+    }
     while (lo < hi) { m = (lo + hi + 1) / 2; if (rp_t[m] <= igt) lo = m; else hi = m - 1; }
     if (rp_log) fprintf(rp_log, "%u %u %04X jill %d %d rec %d %d\n", igt - rp_lag, rp_t[lo], rp_pad[lo], *(int *)0xA62048, *(int *)0xA62050, rp_xz[lo][0], rp_xz[lo][1]);
     return rp_pad[lo];
 }
-__declspec(naked) static void pad_stub(void) {   /* remplace "not eax / and eax,0xFFFF" en 0x42F1FD (lecture de la manette) */
+static unsigned __cdecl pad_filter(unsigned raw) {   /* chaque lecture de la manette : relecture, sinon enregistrement pendant une run */
+    if (rp_on) return rp_padval();
+    if (running && full_run) inp_add(rp_igt(), (unsigned short)raw);
+    return raw;
+}
+__declspec(naked) static void pad_stub(void) {   /* en jeu, remplace "not eax / and eax,0xFFFF" en 0x42F1FD */
+    __asm {
+        not eax
+        and eax, 0xFFFF
+        push ecx
+        push edx
+        push eax
+        call pad_filter
+        add esp, 4
+        pop edx
+        pop ecx
+        ret
+    }
+}
+__declspec(naked) static void pad_stub_demo(void) {   /* en demo (0x42F2C2) : ecx = etat de la demo ; 0 = nos touches, pas celles du fichier */
     __asm {
         not eax
         and eax, 0xFFFF
         cmp rp_on, 0
         je done
-        push ecx
         push edx
-        call rp_padval
+        push eax
+        call pad_filter
+        add esp, 4
         pop edx
-        pop ecx
+        cmp rp_on, 0
+        je done
+        xor ecx, ecx
+        mov byte ptr ds:[0xA5DC0E], 0
     done:
         ret
     }
 }
-static void pad_hook_install(void) {
+static void pad_hook_install(void) {   /* les deux lectures de la manette (en jeu 0x42F1FD, en demo 0x42F2C2) */
     static const unsigned char want[7] = { 0xF7, 0xD0, 0x25, 0xFF, 0xFF, 0x00, 0x00 };
-    unsigned char *p = (unsigned char *)0x42F1FD, c[7]; DWORD old; int rel = (int)((unsigned char *)pad_stub - (p + 5));
-    if (memcmp(p, want, 7)) return;   /* code inattendu : pas de relecture des touches */
-    c[0] = 0xE8; memcpy(c + 1, &rel, 4); c[5] = c[6] = 0x90;
-    VirtualProtect(p, 7, PAGE_EXECUTE_READWRITE, &old); memcpy(p, c, 7); VirtualProtect(p, 7, old, &old);
-    FlushInstructionCache(GetCurrentProcess(), p, 7);
+    static const unsigned at[2] = { 0x42F1FD, 0x42F2C2 }; void *fn[2]; int i;
+    fn[0] = (void *)pad_stub; fn[1] = (void *)pad_stub_demo;
+    for (i = 0; i < 2; i++) {
+        unsigned char *p = (unsigned char *)at[i], c[7]; DWORD old; int rel = (int)((unsigned char *)fn[i] - (p + 5));
+        if (memcmp(p, want, 7)) continue;   /* code inattendu : pas de relecture des touches ici */
+        c[0] = 0xE8; memcpy(c + 1, &rel, 4); c[5] = c[6] = 0x90;
+        VirtualProtect(p, 7, PAGE_EXECUTE_READWRITE, &old); memcpy(p, c, 7); VirtualProtect(p, 7, old, &old);
+        FlushInstructionCache(GetCurrentProcess(), p, 7);
+    }
 }
-static void door_hook(void) { if (!rp_door_hook()) door_snapshot(); ((void (*)(void))0x42E700)(); }
+static void door_hook(void) { if (!rp_door_hook()) door_snapshot("DOOR"); ((void (*)(void))0x42E700)(); }
 static void door_hook_install(void) {   /* remplace "call 0x42E700" en 0x42E21B par un appel a door_hook */
     unsigned char *p = (unsigned char *)0x42E21B; DWORD old; int rel = (int)((unsigned char *)door_hook - (p + 5));
     if (p[0] != 0xE8 || *(int *)(p + 1) != (int)(0x42E700 - 0x42E220)) return;   /* code inattendu : pas d'enregistrement d'etat */
@@ -302,6 +505,10 @@ static void save_run(int fin) {   /* chaque run (finie ou non) : runs\AAAA-MM-JJ
     if (nrec && (f = fopen(p, "wb"))) { fwrite(rec, sizeof(Smp), nrec, f); fclose(f); }
     strcpy(strrchr(p, '.'), ".rpl");
     if (nrpl && (f = fopen(p, "wb"))) { fwrite("RPL1", 1, 4, f); fwrite(rpl, 1, nrpl, f); fclose(f); }
+    strcpy(strrchr(p, '.'), ".ilog");
+    if (nilog && (f = fopen(p, "wb"))) { fwrite("INP2", 1, 4, f); fwrite(ilog, sizeof(Inp), nilog, f); fclose(f); }
+    strcpy(strrchr(p, '.'), ".mon");
+    if (nmon && (f = fopen(p, "wb"))) { fwrite("MON1", 1, 4, f); fwrite(mon, 1, nmon, f); fclose(f); }
     strcpy(strrchr(p, '.'), ".rst");
     if (nrst && (f = fopen(p, "wb"))) { fwrite("RST2", 1, 4, f); fwrite(rst, 1, nrst, f); fclose(f); }
 }
@@ -795,10 +1002,20 @@ static void draw_path(const View *v, const Smp *s, int n, unsigned t0, unsigned 
     x = 160 + (int)((s[dot].x - (v->mnx + v->mxx) / 2) * v->sc); y = 123 - (int)((s[dot].z - (v->mnz + v->mxz) / 2) * v->sc);
     rect(dotc, x - 2, y - 2, 5, 5);
 }
+static char back_file[32]; static int back_id = -1;   /* fin d'une relecture : rouvrir l'historique sur cette run et cette ligne */
+static int has_text(const char *s, const char *q) {   /* q dans s, sans tenir compte des majuscules */
+    int n = (int)strlen(q); for (; *s; s++) if (!_strnicmp(s, q, n)) return 1; return !n;
+}
+static void del_run(const char *txt) {   /* une run de l'historique : tous ses fichiers */
+    static const char *EXT[] = { ".txt", ".trk", ".rpl", ".ilog", ".rst", ".mon", ".name" }; char p[MAX_PATH]; int i;
+    for (i = 0; i < 7; i++) { side_path(p, txt, EXT[i]); DeleteFileA(p); }
+}
 static void history(HWND game) {
-    static RunE r[MAXR]; static Split hs[MAXS], ps[MAXS];
+    static RunE r[MAXR]; static Split hs[MAXS], ps[MAXS]; static int vr[MAXS + 1];   /* vr : lignes affichees (0 = run complete, k+1 = section k) */
+    char q[16] = ""; int nv = 0, reopen = 0;
     static const int SPD[5] = { 1, 2, 4, 8, 16 };
     char p[MAX_PATH], nm[64], a[24], b[24], c[24], ek[4], edit[28]; WIN32_FIND_DATAA fd; HANDLE h; FILE *f;
+    int confirm = 0;   /* 1 : effacer la run choisie, 2 : effacer tout l'historique (Y pour confirmer) */
     int nr = 0, i, sel = 0, top = 0, page = 0, nh = 0, np = 0, run = 1, dirty = 1, best = -1, n, cur_run = 0, ssel = 0, editing = 0, full = 0, spd = 0;
     Smp *ta = 0, *tb = 0; int na = 0, nb = 0, ia = 0, ib = 0, ca = 0, cb = 0, paused = 0; unsigned a0 = 0, a1 = 0, b0 = 0, b1 = 0, el = 0; DWORD last = 0;
     DWORD rp[2] = {0};
@@ -821,7 +1038,13 @@ static void history(HWND game) {
     ov_open(&o, game);
     key_hit(hot[A_HIST], 0);   /* la touche qui a ouvert le menu ne le referme pas */
     key_hit(VK_RETURN, 0);
+    if (back_id >= 0) for (i = 0; i < nr; i++) if (!strcmp(r[i].file, back_file)) { sel = i; reopen = 1; break; }
     while (run && ov_pump()) {
+        if (page == 1) {   /* recherche d'un lieu : on ne garde que les sections dont le nom contient le texte tape */
+            nv = 0;
+            for (i = 0; i <= nh; i++) if (has_text(i ? hs[i - 1].name : "FULL RUN", q)) vr[nv++] = i;
+            if (sel >= nv) sel = max(0, nv - 1);
+        }
         if (focused() && editing) {   /* nom de la run : lettres, chiffres, espace, tiret */
             int vk, len = (int)strlen(edit);
             for (vk = 'A'; vk <= 'Z'; vk++) if (key_hit(vk, 0) && len < 24) { edit[len++] = (char)vk; edit[len] = 0; dirty = 1; }
@@ -835,34 +1058,56 @@ static void history(HWND game) {
                 if (edit[0] && (f = fopen(p, "w"))) { fputs(edit, f); fclose(f); } else if (!edit[0]) DeleteFileA(p);
                 strcpy(r[sel].name, edit); editing = 0; dirty = 1;
             }
+        } else if (focused() && confirm) {
+            if (key_hit('Y', 0)) {
+                if (confirm == 1) { del_run(r[sel].file); memmove(r + sel, r + sel + 1, (nr - sel - 1) * sizeof *r); nr--; if (sel >= nr) sel = max(0, nr - 1); }
+                else { for (i = 0; i < nr; i++) del_run(r[i].file); nr = sel = top = 0; }
+                best = -1; for (i = 0; i < nr; i++) if (r[i].done && (best < 0 || r[i].fin < r[best].fin)) best = i;
+                confirm = 0; dirty = 1;
+            } else if (key_hit('N', 0) || key_hit(VK_ESCAPE, 0)) { confirm = 0; dirty = 1; }
         } else if (focused()) {
-            int rows = page == 1 ? nh + 1 : nr;   /* page des sections : ligne 0 = run complete */
-            if (key_hit(hot[A_HIST], 0) || key_hit(VK_ESCAPE, 0)) run = 0;
+            int rows = page == 1 ? nv : nr, go = 0;
+            if (page == 1) {   /* lettres, chiffres, espace : recherche ; Echap vide d'abord la recherche */
+                int vk, len = (int)strlen(q);
+                for (vk = '0'; vk <= 'Z'; vk++) if ((vk <= '9' || vk >= 'A') && key_hit(vk, 0) && len < 15) { q[len++] = (char)vk; q[len] = 0; sel = top = 0; dirty = 1; }
+                if (key_hit(VK_SPACE, 0) && len && len < 15) { q[len++] = ' '; q[len] = 0; dirty = 1; }
+                if (len && key_hit(VK_ESCAPE, 0)) { q[0] = 0; dirty = 1; }
+            } else if (key_hit(hot[A_HIST], 0)) run = 0;
+            if (key_hit(VK_ESCAPE, 0)) run = 0;
             if (page < 2) {
                 if (key_hit(VK_UP, &rp[0]) && sel > 0) { sel--; dirty = 1; }
                 if (key_hit(VK_DOWN, &rp[1]) && sel < rows - 1) { sel++; dirty = 1; }
                 if (key_hit(VK_PRIOR, 0)) { sel = max(0, sel - 18); dirty = 1; }
                 if (key_hit(VK_NEXT, 0)) { sel = max(0, min(rows - 1, sel + 18)); dirty = 1; }
             }
-            if (page == 0 && nr && key_hit('N', 0)) { strcpy(edit, r[sel].name); editing = 1; dirty = 1; }
-            else if (page == 0 && nr && (key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0))) {
+            if (page == 0 && nr && key_hit(VK_DELETE, 0)) { confirm = 1; dirty = 1; }
+            else if (page == 0 && nr && key_hit('C', 0)) { confirm = 2; dirty = 1; }
+            else if (page == 0 && nr && key_hit('N', 0)) { strcpy(edit, r[sel].name); editing = 1; dirty = 1; }
+            else if (page == 0 && nr && (reopen | key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0))) {
                 sprintf(nm, "runs\\%s", r[sel].file); read_splits(nm, hs, &nh);
                 free(ta); ta = load_trk(r[sel].file, &na);
                 free(tb); tb = 0; nb = 0; np = 0;
                 if (best >= 0 && best != sel) { sprintf(nm, "runs\\%s", r[best].file); read_splits(nm, ps, &np); tb = load_trk(r[best].file, &nb); }
-                cur_run = sel; page = 1; sel = 0; top = 0; dirty = 1;
-            } else if (page == 1 && (key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0)) && ta) {
-                full = sel == 0; ca = cb = 0;
+                cur_run = sel; page = 1; sel = reopen ? min(back_id, nh) : 0; top = 0; dirty = 1; reopen = 0; back_id = -1; q[0] = 0;
+            } else if (page == 1 && nv && (go = key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0)) && replay_load(r[cur_run].file, vr[sel] < 2 ? -1 : vr[sel] - 2)) {
+                int id = vr[sel];   /* section k : depuis la porte qui y entre ; run complete et 1re section : depuis le depart */
+                if (id) rp_tend = hs[id - 1].t;   /* une section : s'arrete a sa porte de sortie */
+                strcpy(back_file, r[cur_run].file); back_id = id;
+                replay_go(); run = 0;
+            } else if (page == 1 && nv && go && ta) {   /* run sans relecture moteur (avant 1.0.4) : trajet vu de dessus */
+                int id = vr[sel];
+                full = id == 0; ca = cb = 0;
                 if (full) { a0 = 0; a1 = hs[nh - 1].t; ia = 0; ca = na; }   /* toute la run, salle par salle */
                 else {
-                    int k = sel - 1;
+                    int k = id - 1;
                     a0 = k ? hs[k - 1].t : 0; a1 = hs[k].t; ca = room_seg(ta, na, a0, a1, &ia);
                     if (tb && np) { int m = match_split(hs, k, ps, np); b0 = m ? ps[m - 1].t : 0; b1 = ps[m].t; cb = room_seg(tb, nb, b0, b1, &ib); }
                 }
-                if (ca) { ssel = sel; page = 2; el = 0; paused = 0; last = GetTickCount(); dirty = 1; }
-            } else if (page == 1 && (key_hit(VK_BACK, 0) | key_hit(VK_LEFT, 0))) { page = 0; sel = cur_run; top = 0; dirty = 1; }
+                if (ca) { ssel = id; page = 2; el = 0; paused = 0; last = GetTickCount(); dirty = 1; }
+            } else if (page == 1 && key_hit(VK_BACK, &rp[0])) { if (q[0]) q[strlen(q) - 1] = 0; else { page = 0; sel = cur_run; top = 0; } dirty = 1; }
+            else if (page == 1 && key_hit(VK_LEFT, 0)) { page = 0; sel = cur_run; top = 0; dirty = 1; }
             else if (page == 2) {
-                if (key_hit(VK_BACK, 0) | key_hit(VK_LEFT, 0)) { page = 1; sel = ssel; dirty = 1; }
+                if (key_hit(VK_BACK, 0) | key_hit(VK_LEFT, 0)) { page = 1; sel = 0; dirty = 1; }
                 if (key_hit(VK_SPACE, 0)) paused = !paused;
                 if (key_hit('R', 0)) el = 0;
                 if (key_hit(VK_UP, 0) && spd < 4) spd++;
@@ -875,8 +1120,9 @@ static void history(HWND game) {
             last = now; dirty = 1;
             if (el > max(a1 - a0, cb ? b1 - b0 : 0) + 90) el = full ? a1 - a0 : 0;   /* salle : en boucle ; run complete : s'arrete a la fin */
         }
+        if (page == 1) { nv = 0; for (i = 0; i <= nh; i++) if (has_text(i ? hs[i - 1].name : "FULL RUN", q)) vr[nv++] = i; }   /* apres une touche : liste a jour */
         if (dirty) {
-            int rows = page == 1 ? nh + 1 : nr, vis = 18;
+            int rows = page == 1 ? nv : nr, vis = 18;
             if (sel < top) top = sel;
             if (sel >= top + vis) top = sel - vis + 1;
             ov_begin(&o);
@@ -925,11 +1171,11 @@ static void history(HWND game) {
                     fmt(a, r[i].fin); text(a, 150, y, i == best ? 0x40C8FF : r[i].done ? col : 0x808080, 1);
                     sprintf(b, "%d", r[i].n); text(b, 210, y, col, 1);
                     if (i == best) text("PB", 240, y, 0x40C8FF, 1); else if (!r[i].done) text("DNF", 240, y, 0x8080FF, 1);
-                } else if (i == 0) {
+                } else if (vr[i] == 0) {
                     text(ta ? "FULL RUN" : "FULL RUN (NO PATH SAVED)", 24, y, ta ? col : 0x808080, 1);
                     fmt(a, hs[nh - 1].t); text(a, 150, y, col, 1);
                 } else {
-                    int k = i - 1;
+                    int k = vr[i] - 1;
                     text(hs[k].name, 24, y, col, 1);
                     fmt(a, hs[k].t); text(a, 150, y, col, 1);
                     fmt(b, hs[k].t - (k ? hs[k - 1].t : 0)); text(b, 200, y, col, 1);
@@ -940,10 +1186,12 @@ static void history(HWND game) {
                     }
                 }
             }
-            if (editing) sprintf(nm, "TYPE A NAME  ENTER SAVE  ESC CANCEL  (EMPTY = DATE)");
+            if (confirm == 1) sprintf(nm, "DELETE THIS RUN?  Y YES  N NO");
+            else if (confirm == 2) sprintf(nm, "CLEAR ALL %d RUNS?  Y YES  N NO", nr);
+            else if (editing) sprintf(nm, "TYPE A NAME  ENTER SAVE  ESC CANCEL  (EMPTY = DATE)");
             else if (page == 2) sprintf(nm, "SPACE PAUSE  R RESTART  UP/DOWN SPEED  LEFT BACK  %s/ESC CLOSE", ek);
-            else if (page == 1) sprintf(nm, ta ? "ENTER REPLAY  LEFT BACK  %s/ESC CLOSE" : "UP/DOWN SCROLL  LEFT BACK  %s/ESC CLOSE", ek);
-            else sprintf(nm, "ENTER OPEN  N RENAME  %s/ESC CLOSE", ek);
+            else if (page == 1) sprintf(nm, "SEARCH: %s_  ENTER REPLAY  LEFT BACK  ESC CLOSE", q);
+            else sprintf(nm, "ENTER OPEN  N RENAME  DEL DELETE  C CLEAR  %s/ESC CLOSE", ek);
             text(nm, 160 - (int)strlen(nm) * 2, 224, 0xA0A0A0, 1);
             ov_end(&o);
             if (!editing && page < 2) dirty = 0;
@@ -1078,8 +1326,16 @@ static int keydef_save(void) {   /* reecrit la ligne Key_Def de config.ini avec 
     end = ln; while (*end && *end != '\r' && *end != '\n') end++;
     n = sprintf(nl, "Key_Def =");
     for (i = 0; i < 28; i++) n += sprintf(nl + n, " %02X", k[i]);
-    if ((f = fopen(p, "wb"))) { fwrite(buf, 1, ln - buf, f); fwrite(nl, 1, n, f); fwrite(end, 1, strlen(end), f); fclose(f); }
-    free(buf); return f != 0;
+    {   /* ecrit a cote puis remplace : un plantage en cours d'ecriture ne laisse pas un config.ini a moitie vide */
+        char tmp[MAX_PATH + 8]; int ok = 0;
+        sprintf(tmp, "%s.new", p);
+        if ((f = fopen(tmp, "wb"))) {
+            ok = fwrite(buf, 1, ln - buf, f) == (size_t)(ln - buf) && fwrite(nl, 1, n, f) == (size_t)n && fwrite(end, 1, strlen(end), f) == strlen(end);
+            ok = !fclose(f) && ok && MoveFileExA(tmp, p, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            if (!ok) DeleteFileA(tmp);
+        }
+        free(buf); return ok;
+    }
 }
 static int pick_folder(HWND owner, char *out) {   /* fenetre Windows de choix d'un dossier */
     BROWSEINFOA bi; LPITEMIDLIST id; int ok;
@@ -1217,6 +1473,25 @@ static void help_menu(HWND game) {   /* aide : jeu en pause, sinon la demo du me
     ov_close(&o);
 }
 
+static int rp_slow;   /* ralenti de la relecture : 0 = x1, 1 = x1/2, 2 = x1/4 */
+static void rp_pause(HWND game) {   /* relecture en pause : le jeu est fige tant que cette boucle tourne */
+    Ov o; int run = 1; unsigned c0 = CURR;
+    ov_open(&o, game);
+    key_hit(VK_SPACE, 0);
+    ov_begin(&o);
+    rect(0x101010, 90, 100, 140, 30);
+    text("REPLAY PAUSED", 160 - 13 * 2, 106, 0x00FFFF, 1);
+    text("SPACE RESUME  F9 STOP", 160 - 21 * 2, 118, 0xA0A0A0, 1);
+    ov_end(&o);
+    while (run && ov_pump()) {
+        if (focused() && key_hit(VK_SPACE, 0)) run = 0;
+        if (focused() && (GetAsyncKeyState(VK_F9) & 0x8000)) { replay_end(); run = 0; }
+        Sleep(15);
+    }
+    ov_close(&o);
+    SAVE += CURR - c0;   /* si l'horloge du jeu a avance pendant la pause, le temps de jeu reste cale */
+}
+
 __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
     static int menu_state, pdown, kdown, hdown, ed[4], gdown; static DWORD toast, title_t; static const char *tmsg; static unsigned tcol;
     char a[32], b[32];
@@ -1228,12 +1503,17 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
     if (!loaded) { loaded = 1; load(); load_layout(); load_keys(); probe(); load_settings(); last_pos = pos; last_total = total; }
     if (g_base) keys_apply();   /* touches 3 et 4 des actions du jeu */
     { static int hooked; if (!hooked) { hooked = 1; door_hook_install(); pad_hook_install(); } }
-    if ((st & 0x8000000) && !rp_pending) {   /* essai : runs\replay.txt = "<run>.txt <porte> [decalage]" relance cette porte */
-        static int poll; char p[MAX_PATH], fn[40]; int d = 0, lag = 0, md = 3; FILE *f;
-        if (++poll % 30 == 0) { path(p, "replay.txt");
-            if ((f = fopen(p, "r"))) { int ok = fscanf(f, "%39s %d %d %d", fn, &d, &lag, &md) >= 2; fclose(f); DeleteFileA(p); if (ok) { rp_lag = lag; rp_mode = md; replay_start(fn, d); } } }
+    if (rp_on && focused() && (GetAsyncKeyState(VK_F9) & 0x8000)) replay_end();   /* F9 : fin de la relecture, retour au titre */
+    if (rp_on && rp_monwait && (STATE & 0x8000000) && !(STATE & 0x00C10000) && rp_mon_apply()) rp_monwait = 0;   /* attend la salle du bloc enregistre */
+    if (rp_on && !rp_sync) rp_puppet();
+    if (rp_on && focused()) {   /* pendant la relecture : Espace pause, haut/bas vitesse */
+        static DWORD last;
+        if (key_hit(VK_DOWN, 0) && rp_slow < 2) rp_slow++;
+        if (key_hit(VK_UP, 0) && rp_slow > 0) rp_slow--;
+        if (rp_slow) { DWORD now = GetTickCount(), dt = now - last; if (dt < 100) Sleep(dt * ((1 << rp_slow) - 1)); }   /* chaque image dure 2 ou 4 fois plus */
+        last = GetTickCount();
+        if (key_hit(VK_SPACE, 0)) { rp_pause(GetForegroundWindow()); return; }
     }
-    if (rp_on && focused() && (GetAsyncKeyState(VK_F9) & 0x8000)) rp_stop();
     {   /* ecrans avant la run : T et I choisissent ce qui s'affiche pendant la run (sauve dans hud_layout.txt) */
         int prerun = OLDRM == 0xFF && OLDCAM == 0xFF && HP == 0 && U8(0xA449E0) == 3 && U8(0xA449E1) != 0;
         static int pt, pi;
@@ -1244,12 +1524,12 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
         }
     }
 
-    if (HP == 65516 || OLDRM == 0xFF || OLDCAM == 0xFF || (focused() && (GetAsyncKeyState(VK_F9) & 0x8000))) {   /* retour au menu (F9) / nouvelle partie : reset auto */
+    if (HP == 65516 || OLDRM == 0xFF || OLDCAM == 0xFF) {   /* retour au titre (double F9 de REbirth confirme) / nouvelle partie : reset auto ; pas sur le 1er F9, que REbirth peut annuler */
         if (running && full_run && ncur) save_run(0);   /* run abandonnee (F9, titre, game over) : gardee dans l'historique */
         running = 0; finished = 0; ncur = 0; idx = 0; offset = 0;
     }
-    if (!rp_on && !rp_pending && !running && !finished && ROOM == 13 && CAM == 11 && (st & 0x8000000)) {        /* depart officiel */
-        running = 1; full_run = 1; visible = 1; offset = 0; ncur = 0; idx = 0; nrec = 0; nrpl = 0; if (caprpl < 0) caprpl = 0; nrst = 0; if (caprst < 0) caprst = 0; if (snap_prev) memset(snap_prev, 0, SNAP_N); GetLocalTime(&run_start);
+    if (!rp_on && !(st & 0x10000000) && !running && !finished && ROOM == 13 && CAM == 11 && (st & 0x8000000)) {        /* depart officiel */
+        running = 1; full_run = 1; visible = 1; offset = 0; ncur = 0; idx = 0; nrec = 0; nrpl = 0; if (caprpl < 0) caprpl = 0; nilog = 0; if (capilog < 0) capilog = 0; nrst = 0; if (caprst < 0) caprst = 0; nmon = 0; if (capmon < 0) capmon = 0; if (snap_prev) memset(snap_prev, 0, SNAP_N); GetLocalTime(&run_start); rst_on = 1; cur_t = 0; door_snapshot("STRT");
         if (g_base) { *(int *)(g_base + 0x701154) = lay[E_VIE].on || lay[E_BOSS].on ? 2 : 0; g_base[0x96A039] = 1; }   /* SRT selon le choix d'avant la run, touches allumees, FPS laisses tels quels */
     }
 
@@ -1267,6 +1547,7 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
     t = !running && !finished ? 0 : igt >= offset ? igt - offset : 0;   /* hors run : 0:00.00 */
     if (running && full_run) { rec_add(t); rpl_add(t); }
     rst_on = running && full_run; cur_t = t;
+    if (rst_on && mon_wait && (st & 0x8000000) && !(st & 0x00C10000) && (STAGE << 8 | ROOM) != mon_from) { mons_snapshot(); mon_wait = 0; }   /* 1er instant jouable de la salle */
     if (running && pos != last_pos) {   /* porte franchie */
         add_split(door_name(OLDRM, ROOM), t);
         if (full_run && !pb_fin && ncur > npb) save_pb(0);   /* pas encore de run fini : garder le plus avance */
@@ -1296,12 +1577,13 @@ __declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
     {   /* titre : ancienne salle/camera 0xFF et pas de PV (signal de retour au titre des autosplitters) */
         int title = OLDRM == 0xFF && OLDCAM == 0xFF && HP == 0 && U8(0xA449E0) == 3;   /* 0 logos, 2 fondu, 3 menu principal */
         if (key_edge(hot[A_HELP], &hdown) && title && U8(0xA449E1) == 0) { help_menu(GetForegroundWindow()); return; }
-        { static int ldown; if (key_edge(hot[A_HIST], &ldown) && title && U8(0xA449E1) == 0) { history(GetForegroundWindow()); return; } }
+        { static int ldown; if ((key_edge(hot[A_HIST], &ldown) || (rp_back && !rp_on)) && title && U8(0xA449E1) == 0) { rp_back = 0; history(GetForegroundWindow()); return; } }   /* fin de relecture : retour dans l'historique */
         { static int cdown; if (key_edge(hot[A_CTRL], &cdown) && title && U8(0xA449E1) == 0) { controls(GetForegroundWindow()); return; } }
         if (key_edge(hot[A_GL], &gdown) && title) { gl_apply(!*(int *)(g_base + 0x701174)); save_settings(); }   /* GL : seulement avant la run */
         if (!title) title_t = 0;
         else { if (!title_t) title_t = GetTickCount(); title_screen(GetTickCount() - title_t); }
     }
+    if (rp_on) { static const char *SL[3] = { "REPLAY  SPACE PAUSE  UP/DOWN SPEED  F9 STOP", "REPLAY X1/2  SPACE PAUSE  UP/DOWN SPEED  F9 STOP", "REPLAY X1/4  SPACE PAUSE  UP/DOWN SPEED  F9 STOP" }; const char *m = SL[rp_slow]; text(m, 160 - (int)strlen(m) * 2, 14, 0x00FFFF, 1); }
     if (toast && GetTickCount() < toast) text(tmsg, 160 - (int)strlen(tmsg) * 2, 4, tcol, 1); else toast = 0;
     if (g_base[0x96A03A]) {   /* mode HUD (touche I) : drapeau pose par ddraw.dll ce frame-ci */
         int bhp = *(int *)(g_base + 0x96A03C), dt;

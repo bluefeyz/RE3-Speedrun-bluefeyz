@@ -34,12 +34,12 @@ Run the installer again and click **Check for updates**. It downloads the latest
 | U | HD textures on/off |
 | K | Smooth 60 FPS |
 | G | GL Tool (main menu) |
-| L | Run history (main menu): every run, finished or not; N to rename; full-run or section replays |
+| L | Run history (main menu): every run, finished or not; N to rename, Del to delete a run, C to clear all (asks Y/N); full-run or section replays rebuilt by the game engine (same zombies and same luck as the run, for runs recorded since 1.0.4) |
 | J | Controls (main menu): up to 4 keys per game action, saved in the game's `config.ini`; I imports keys from another RE3 folder |
 | N | Stretch: 16:9 picture (fullscreen) or 16:9 window |
 | H | Help (main menu) |
 | P | HUD editor (positions, sizes, hotkeys) |
-| F9 | Back to menu, timer resets |
+| F9 | Back to menu (press twice, as REbirth asks); the run is kept in the history |
 
 Before a run (difficulty / costume screens) you can choose HD, 60 FPS, GL Tool, SRT and Timer. Your choices are saved.
 
