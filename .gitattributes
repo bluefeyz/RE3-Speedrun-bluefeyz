@@ -1,4 +1,9 @@
+# Files covered by the release signature (manifest.txt) are stored byte for byte: no line ending conversion.
 *.patch binary
 *.dll binary
-*.bat text eol=crlf
-*.ps1 text eol=crlf
+*.bat binary
+*.ps1 binary
+version.txt binary
+files/** binary
+manifest.txt binary
+manifest.sig binary

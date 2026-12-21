@@ -2,3 +2,5 @@
 *.exp
 *.lib
 *.bak
+*signing-key*
+*.xml

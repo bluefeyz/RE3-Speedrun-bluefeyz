@@ -43,6 +43,11 @@ Run the installer again and click **Check for updates**. It downloads the latest
 
 Before a run (difficulty / costume screens) you can choose HD, 60 FPS, GL Tool, SRT and Timer. Your choices are saved.
 
+## Safety
+- Download RE3 Speedrun only from this page.
+- Every release is signed by the author. The updater checks the signature and every file before installing anything; if one file was changed by someone else, it installs nothing.
+- The installer only writes inside your RE3 folder, plus a desktop shortcut and the remembered folder path.
+
 ## Your data
 Your runs, PB, keys and settings are created on your own PC when you play (`_hd_outils\timer`, `runs` folder). Nothing of yours is uploaded, and this repository ships none.
 
@@ -53,4 +58,4 @@ Copy `ddraw.dll` and `config.ini` back from `_backup_speedrun`, then delete `_hd
 - `src/timer`: the in-game mod (`re3timer.dll`, build with `build.bat`, Visual Studio Build Tools x86)
 - `src/patch_ddraw`: scripts that patch Classic REbirth's `ddraw.dll`
 - `tools/make_patch.py`: makes `files/ddraw.patch` from the original and patched `ddraw.dll`
-- To publish a new version: update the files, raise `version.txt`, push to `main`.
+- To publish a new version: update the files, raise `version.txt`, sign with `tools/sign_release.ps1 <private key>` (the key is never in this repository), push to `main`.

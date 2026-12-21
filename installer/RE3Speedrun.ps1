@@ -10,6 +10,41 @@ $ExeSpeed  = 'BIOHAZARD (R) 3 Speedrun.exe'
 $PrefDir   = Join-Path $env:APPDATA 'RE3Speedrun'
 $PrefFile  = Join-Path $PrefDir 'game_folder.txt'
 
+# Releases are signed by the author (tools/sign_release.ps1). An update is installed only if manifest.sig matches this key
+# and every file matches manifest.txt, so a hacked repository or download cannot push other code to players.
+$ReleaseKey = '<RSAKeyValue><Modulus>wEiEkE67kVljmE5EOdqAE34XfX15uyCbhNPT+dXuJZrxZHMAER5B31LOblolt8CoPdjfvxSCPe1D2AdV1adkNtXR89ySvcMJQlbm7zKfKbmyBUqzoAvKBj5Stfx9BYaINzrG/Un4lVxMVAQWKSDWcagPAJkU0OP9PpCpOzzxgkDRyWFDhfCRGIvMoSVt1CKxl3E1YRlWi+8gicBIr7kt2lsrduxLgZOTVGGJvls9zXffZ9scA4ppdK0+aGoZzIgCGsWYHkTklGD+CXViR/lY1YbcptrB7DRbq82PdJkEjHsMRYr1rehKGjoXE6eFFBPM3sff0gtzzhflV1bwEiaeIhF4gtbGRlVFhCUj5QqoFFJ1qb1A6WomI/tz86X/mGVt3NXHwwYBZjQdOrny2Hq4vVH4VaQV1VdagpNKOBYpU1HbI243yAW4RUxMtLe4lCtrIRAAP8CkjiKOC9F3XeWur3HFJIMNK92waKHJHxhJ8H4FCg9F+J+/STEmoqbVVHgx</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>'
+
+function Test-Release([string]$src) {
+    $m = Join-Path $src 'manifest.txt'; $s = Join-Path $src 'manifest.sig'
+    if (-not (Test-Path -LiteralPath $m) -or -not (Test-Path -LiteralPath $s)) { throw 'This download is not signed by the author: nothing was installed.' }
+    $mb = [IO.File]::ReadAllBytes($m)
+    $rsa = New-Object Security.Cryptography.RSACryptoServiceProvider; $rsa.FromXmlString($ReleaseKey)
+    $ok = $false; try { $ok = $rsa.VerifyData($mb, [Security.Cryptography.CryptoConfig]::MapNameToOID('SHA256'), [Convert]::FromBase64String(([IO.File]::ReadAllText($s)).Trim())) } catch { }
+    if (-not $ok) { throw 'The signature of this download is wrong: nothing was installed.' }
+    $want = @{}
+    foreach ($l in [Text.Encoding]::UTF8.GetString($mb).Split("`n")) { if ($l -match '^([0-9a-f]{64})  (.+)$') { $want[$Matches[2]] = $Matches[1] } }
+    $have = @('Install RE3 Speedrun.bat', 'version.txt') + (Get-ChildItem -LiteralPath (Join-Path $src 'installer'), (Join-Path $src 'files') -Recurse -File | ForEach-Object { $_.FullName.Substring($src.TrimEnd('\').Length + 1).Replace('\', '/') })
+    foreach ($f in $have) {
+        $p = Join-Path $src $f
+        if (-not $want.ContainsKey($f) -or -not (Test-Path -LiteralPath $p) -or (Get-Sha ([IO.File]::ReadAllBytes($p))) -ne $want[$f]) { throw "File not signed by the author ($f): nothing was installed." }
+    }
+    foreach ($f in $want.Keys) { if (-not (Test-Path -LiteralPath (Join-Path $src $f))) { throw "Signed file missing ($f): nothing was installed." } }
+}
+
+function Expand-Safe([string]$zip, [string]$dest) {   # refuses entries that would land outside $dest
+    $root = [IO.Path]::GetFullPath($dest).TrimEnd('\') + '\'
+    $z = [IO.Compression.ZipFile]::OpenRead($zip)
+    try {
+        foreach ($e in $z.Entries) {
+            $t = [IO.Path]::GetFullPath((Join-Path $root $e.FullName))
+            if (-not $t.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw 'Damaged download: nothing was installed.' }
+            if ($e.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force $t | Out-Null; continue }
+            New-Item -ItemType Directory -Force (Split-Path -Parent $t) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $t, $true)
+        }
+    } finally { $z.Dispose() }
+}
+
 function Get-Sha([byte[]]$b) { -join ([Security.Cryptography.SHA256]::Create().ComputeHash($b) | ForEach-Object { $_.ToString('x2') }) }
 
 function Read-Patch([string]$file) {
@@ -165,8 +200,10 @@ function Update-Speedrun([string]$game, [scriptblock]$log) {
     try {
         & $log 'Downloading the latest version...'
         Invoke-WebRequest -UseBasicParsing "https://github.com/$Repo/archive/refs/heads/main.zip" -OutFile (Join-Path $tmp 'main.zip')
-        Expand-Archive -LiteralPath (Join-Path $tmp 'main.zip') -DestinationPath $tmp
+        Expand-Safe (Join-Path $tmp 'main.zip') $tmp
         $src = Get-ChildItem -LiteralPath $tmp -Directory | Select-Object -First 1
+        Test-Release $src.FullName
+        & $log 'Signature checked: this version comes from the author.'
         Install-Speedrun $src.FullName $game $log
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -206,7 +243,7 @@ $browse.Add_Click({
 $install.Add_Click({
     $g = Resolve-GameFolder $box.Text
     if (-not $g) { & $log 'No Simplified Chinese RE3 found there. RE3 Speedrun needs the Simplified Chinese PC version of Resident Evil 3: pick the folder that contains its exe.'; return }
-    try { Install-Speedrun $Here $g $log; & $log 'Done. Launch the game with the RE3 Speedrun shortcut.' } catch { & $log "ERROR: $($_.Exception.Message)" }
+    try { Test-Release $Here; Install-Speedrun $Here $g $log; & $log 'Done. Launch the game with the RE3 Speedrun shortcut.' } catch { & $log "ERROR: $($_.Exception.Message)" }
     Show-Versions | Out-Null
 })
 $update.Add_Click({
