@@ -1,0 +1,247 @@
+# Portes de la route RE3 (ancienne salle -> nouvelle salle | nom de la salle quittee)
+# Source : autosplitter LiveSplit RE3aio.asl de deserteagle417 (github.com/deserteagle417/RE3-Autosplitter), splits "Custom"
+13 1 Starting Alley
+1 0 Warehouse
+0 1 Warehouse Save
+1 2 Warehouse
+2 3 Warehouse Alley
+3 4 Warehouse Street
+4 3 Basement Reset (Exit)
+3 4 Basement Reset (Re-enter)
+4 6 Basement Alley
+6 5 Bar Jack Street
+5 7 Bar Jack Alley
+7 5 Bar Jack
+5 8 Bar Jack Alley
+8 9 Barricade Alley
+9 12 Burning Alley
+12 9 Save Room
+9 10 Burning Alley
+10 16 RPD Street
+16 17 RPD Front
+17 18 RPD Hall
+18 19 RPD West Office
+19 20 RPD Evidence Room
+20 24 RPD 1F Stairs
+24 25 RPD 2F Stairs
+25 26 STARS Hallway
+26 25 STARS Office
+25 24 STARS Hallway
+24 20 RPD 2F Stairs
+20 19 RPD 1F Stairs
+19 18 RPD Evidence Room
+18 17 RPD West Office
+17 37 RPD Hall
+37 36 RPD Front
+36 26 RPD Street
+26 24 Parasite Alley
+24 0 Firehose Alley
+0 1 Bus Street
+1 27 Parking Lot
+27 2 Parking Lot Save
+2 3 Parking Lot Back
+3 5 Construction Site
+5 6 Compass Alley
+6 17 Shopping Alley
+17 6 Restaurant
+17 18 Restaurant Basement
+18 6 Restaurant Basement
+6 22 Shopping Alley
+22 6 Save Room
+6 7 Shopping Alley
+7 16 Press Street
+16 15 Press 1F
+15 16 Press 2F
+16 7 Press 1F
+7 8 Press Street
+8 9 Y Alley
+9 10 Party Party Alley
+10 11 Lonsdale Yard
+11 12 Train Station
+12 12 Rear Train Car
+12 11 Front Train Car
+11 10 Train Station
+10 9 Lonsdale Yard
+9 8 Party Party Alley
+8 14 Y Alley
+14 13 Gas Station Street
+13 23 Gas Station Inside
+23 8 Gas Station Street
+8 7 Y Alley
+7 6 Press Street
+6 5 Shopping Alley
+5 6 Compass Alley
+6 7 Shopping Alley
+7 8 Press Street
+8 7 Y Alley
+7 6 Press Street
+6 5 Shopping Alley
+5 3 Compass Alley
+3 4 Construction Site
+4 19 Power Station Outside
+19 20 Power Station Access
+20 4 Power Station
+4 3 Power Station Outside
+3 2 Construction Site
+2 27 Parking Lot Back
+27 1 Parking Lot Save
+1 0 Parking Lot
+0 24 Bus Street
+24 26 Firehose Alley
+26 36 Parasite Alley
+36 35 RPD Street
+35 14 Burning Alley
+14 11 Alley to Sales Office
+11 27 Outside Sales Office
+27 28 Sales Office
+28 27 Sales Office Storage
+27 11 Sales Office
+11 14 Outside Sales Office
+14 35 Alley to Sales Office
+35 36 Burning Alley
+36 26 RPD Street
+26 24 Parasite Alley
+24 0 Firehose Alley
+0 1 Bus Street
+1 27 Parking Lot
+27 2 Parking Lot Save
+2 3 Parking Lot Back
+3 5 Construction Site
+5 6 Compass Alley
+6 22 Shopping Alley
+22 6 Rusty Crank Save
+6 7 Shopping Alley
+7 8 Press Street
+8 14 Y Alley
+14 13 Gas Station Street
+13 23 Gas Station Inside
+23 8 Gas Station Street
+8 9 Y Alley
+9 10 Party Party Alley
+10 11 Worm Encounter
+11 12 Train Station
+12 12 Rear Train Car
+12 21 Front Train Car
+21 21 Rear Train Car (Moving)
+21 5 Train Crash
+5 6 Clock Tower Bedroom
+6 7 Chess Room
+7 4 Library
+4 2 CT Hall 1F
+2 1 Dining Room
+1 0 Piano Room
+0 1 Chapel
+1 2 Piano Room
+2 4 Dining Room
+4 10 CT Hall 1F
+10 11 CT Hall 2F
+11 12 CT Balcony
+12 11 Clock Tower
+11 10 CT Balcony
+10 4 CT Hall 2F
+4 7 CT Hall 1F
+7 8 Library
+8 9 Chronos Corridor
+9 8 Clock Puzzle
+8 7 Chronos Corridor
+7 4 Library
+4 10 CT Hall 1F
+10 11 CT Hall 2F
+11 12 CT Balcony
+12 11 Clock Tower
+11 13 CT Balcony
+13 16 Clock Tower Nemesis Fight
+16 23 Start Carlos Segment
+23 23 Piano Room
+23 22 Dining Room
+22 19 CT Hall 1F
+19 20 Library
+20 21 Chronos Corridor
+21 23 Clock Puzzle Room
+23 2 Hospital Street
+2 3 Hospital Lobby
+3 4 Hospital Save
+4 5 Hospital Office
+4 9 Hospital Office
+9 10 Hospital B3 Hall
+10 11 Hospital Laboratory
+11 10 Hospital Vaccine Room
+10 9 Hospital Laboratory
+9 5 Hospital B3 Hall
+5 8 Hospital 4F Hall
+8 5 Hospital Data Room
+5 6 Hospital 4F Hall
+6 5 Hospital Room 402
+5 4 Hospital 4F Hall
+5 9 Hospital 4F Hall
+9 10 Hospital B3 Hall
+10 11 Hospital Laboratory
+11 10 Hospital Vaccine Room
+10 9 Hospital Laboratory
+9 4 Hospital B3 Hall
+4 3 Hospital Office
+3 2 Hospital Save
+2 23 Hospital Lobby
+23 21 Hospital Street
+21 20 Clock Puzzle Room
+20 19 Chronos Corridor
+19 22 Library
+22 23 CT 1F Hall
+23 23 Dining Room
+23 16 Piano Room
+16 0 Save Jill
+0 15 Chapel
+15 14 Piano/Dining Room
+14 7 CT 1F Hall
+7 8 Library
+8 9 Chronos Corridor
+9 0 Clock Puzzle Room
+0 1 Hospital Street
+1 0 Park Office
+0 12 Hospital Street
+12 14 Park Entrance
+14 15 Lake Walkway
+15 14 Park Rear Exit
+14 12 Lake Walkway
+12 13 Park Entrance
+13 16 Fountain
+16 17 Fountain Tunnel
+17 18 Graveyard
+18 20 Graveyard Cabin
+20 18 Cabin Radio Room
+18 21 Graveyard Cabin
+21 16 Gravedigger Fight
+16 13 Fountain Tunnel
+13 12 Fountain
+12 14 Park Entrance
+14 15 Lake Walkway
+15 16 Park Rear Exit
+16 0 Factory Access
+0 1 Factory Main Hall
+1 2 Factory Save
+2 1 Steam Room
+1 0 Factory Save
+0 3 Factory Main Hall
+3 0 Treatment Room Reset (Exit)
+0 3 Treatment Room Reset (Re-enter)
+3 3 Treatment Room
+3 7 Elevator
+7 4 Toxic Pool Room
+4 5 Factory Sewer Hall
+5 6 Factory B1 Save
+6 5 Water Puzzle
+5 4 Factory B1 Save
+4 7 Factory Sewer Hall
+7 3 Toxic Pool Room
+3 3 Elevator
+3 8 Treatment Room
+8 9 Disposal Access
+9 8 Waste Disposal Nemesis Fight
+8 3 Disposal Access
+3 0 Treatment Room
+0 10 Factory Main Hall
+10 11 Communication Room
+11 12 Hatch Escape Path
+12 13 Junkyard
+13 15 Final Nemesis Fight
+15 14 Escape Elevator

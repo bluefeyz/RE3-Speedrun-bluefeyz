@@ -1,0 +1,899 @@
+/* Timer facon LiveSplit pour RE3 Classic REbirth, appele a chaque image par ddraw.dll (patch_fps.py).
+   Logique et adresses reprises de l'autosplitter LiveSplit RE3aio.asl (deserteagle417), version REbirth :
+   - IGT = total si fin de partie, sinon courant - sauvegarde + total (1/60 s)
+   - depart : salle 13, camera 11, drapeau 0x8000000 ; reset : PV 65516 ou ancienne salle/camera 0xFF
+   - fin : salle 14 depuis 15, camera 2, drapeau 0x4000, total qui change
+   - un split a chaque porte, nomme d'apres route.txt (portes de la route dans l'ordre)
+   Touche T : appui court = afficher/masquer, maintenue 1 s = reset manuel.
+   Dessine aussi tout le HUD (vie, boss, FPS, touches) ; touche P : editeur de position/taille (hud_layout.txt). */
+#include <windows.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+
+#define U8(a)  (*(volatile unsigned char *)(a))
+#define U16(a) (*(volatile unsigned short *)(a))
+#define U32(a) (*(volatile unsigned int *)(a))
+#define STAGE  U16(0xA673C6)
+#define ROOM   U8(0xA673C8)
+#define CAM    U8(0xA673CA)
+#define OLDRM  U8(0xA673CC)
+#define OLDCAM U8(0xA673CE)
+#define STATE  U32(0xA61CA0)
+#define HP     U16(0xA620E0)
+#define TOTAL  U32(0xA67378)
+#define SAVE   U32(0xA61D64)
+#define CURR   U32(0xA449D4)
+#define MAXS 512
+#define LOOKAHEAD 8   /* portes optionnelles de la route (Nemesis%, early crank...) que l'on peut sauter */
+
+typedef struct { unsigned char from, to; char name[24]; } Door;
+typedef struct { unsigned t; char name[24]; } Split;
+static Door route[300];
+static Split cur[MAXS], pb[MAXS];
+static int nroute, idx, ncur, npb, pb_fin, loaded, visible, running, finished, full_run;
+static unsigned offset, last_pos, last_total, tdown;
+static char dir[MAX_PATH];
+
+static void path(char *out, const char *file) { sprintf(out, "%s%s", dir, file); }
+
+static void ascii(char *o, const char *s, int n) {   /* la police du jeu n'a que l'ASCII */
+    char *e = o + n - 1;
+    for (; *s && *s != '\n' && *s != '\r' && o < e; s++) if (*s >= 32 && *s < 127) *o++ = *s;
+    *o = 0;
+}
+
+static int read_splits(const char *file, Split *o, int *n) {   /* "FIN x" puis "temps nom" ; renvoie x */
+    char p[MAX_PATH], line[128]; FILE *f; unsigned t; int k, fin = 0;
+    *n = 0; path(p, file);
+    if (!(f = fopen(p, "r"))) return 0;
+    if (fgets(line, sizeof line, f)) fin = atoi(line + 4);
+    while (*n < MAXS && fgets(line, sizeof line, f) && sscanf(line, "%u %n", &t, &k) == 1) {
+        o[*n].t = t; ascii(o[*n].name, line + k, 24); (*n)++;
+    }
+    fclose(f);
+    return fin;
+}
+
+static void load(void) {
+    char p[MAX_PATH], line[128]; FILE *f; HMODULE m; unsigned a, b; int n;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)load, &m);
+    GetModuleFileNameA(m, dir, MAX_PATH); *(strrchr(dir, '\\') + 1) = 0;
+    path(p, "route.txt");
+    if ((f = fopen(p, "r"))) {
+        while (nroute < 300 && fgets(line, sizeof line, f))
+            if (line[0] != '#' && sscanf(line, "%u %u %n", &a, &b, &n) == 2) {
+                route[nroute].from = (unsigned char)a; route[nroute].to = (unsigned char)b;
+                ascii(route[nroute].name, line + n, 24); nroute++;
+            }
+        fclose(f);
+    }
+    pb_fin = read_splits("re3_timer_pb.txt", pb, &npb);
+}
+
+int hdbg_init(unsigned char *base); void hdbg_reload(void); extern char hdbg_log[MAX_PATH];   /* hdbg.c : decors HD */
+int interp_init(unsigned char *base); extern int interp_on; extern char interp_log[MAX_PATH], interp_dump[MAX_PATH];   /* interp.c : images intermediaires */
+static void probe(void) {   /* sonde de recherche (60 FPS) : seulement si _hd_outils\probe\ON existe */
+    char p[MAX_PATH], lg[MAX_PATH]; HMODULE m; void (__cdecl *f)(const char *);
+    path(hdbg_log, "hdbg_log.txt");
+    hdbg_init((unsigned char *)GetModuleHandleA("ddraw.dll"));
+    interp_on = interp_init((unsigned char *)GetModuleHandleA("ddraw.dll"));   /* images intermediaires, touche K */
+    path(p, "..\\probe\\IMMERSE");   /* essai : force le mode immersif, meme dans la demo du titre */
+    if (GetFileAttributesA(p) != INVALID_FILE_ATTRIBUTES) { extern int shadow_on, shadow_force; shadow_on = shadow_force = 1; }
+    path(p, "..\\probe\\ON");
+    if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) return;
+    path(interp_log, "interp_log.txt"); path(interp_dump, "..\\probe\\PRIMS");   /* statistiques 60 FPS : mode recherche seulement */
+    path(p, "..\\probe\\re3probe.dll"); path(lg, "..\\probe\\present_log.txt");
+    if ((m = LoadLibraryA(p)) && (f = (void (__cdecl *)(const char *))GetProcAddress(m, "probe_start"))) f(lg);
+}
+
+static void save_pb(int fin) {
+    char p[MAX_PATH]; FILE *f; int i;
+    memcpy(pb, cur, sizeof(Split) * ncur); npb = ncur; pb_fin = fin;
+    path(p, "re3_timer_pb.txt");
+    if ((f = fopen(p, "w"))) {
+        fprintf(f, "FIN %d\n", fin);
+        for (i = 0; i < npb; i++) fprintf(f, "%u %s\n", pb[i].t, pb[i].name);
+        fclose(f);
+    }
+}
+
+/* trajet de Jill pendant la run (position monde, 30 echantillons/s), sauve a cote des splits (runs\*.trk) */
+#define PX (*(volatile int *)0xA62048)
+#define PZ (*(volatile int *)0xA62050)
+typedef struct { unsigned t; unsigned char stage, room; short x, z; } Smp;
+static Smp *rec; static int nrec, caprec;
+static void rec_add(unsigned t) {
+    if (nrec && t - rec[nrec - 1].t < 2) return;
+    if (nrec == caprec) {
+        Smp *n2 = caprec < (1 << 22) ? (Smp *)realloc(rec, sizeof(Smp) * (caprec ? caprec * 2 : 65536)) : 0;
+        if (!n2) return;   /* plus de place : le trajet s'arrete la, la run continue */
+        rec = n2; caprec = caprec ? caprec * 2 : 65536;
+    }
+    rec[nrec].t = t; rec[nrec].stage = (unsigned char)STAGE; rec[nrec].room = ROOM; rec[nrec].x = (short)PX; rec[nrec].z = (short)PZ; nrec++;
+}
+
+static void save_run(void) {   /* chaque run finie : runs\AAAA-MM-JJ_HH-MM-SS.txt, meme format que le PB */
+    char p[MAX_PATH], nm[48]; FILE *f; int i; SYSTEMTIME s;
+    path(p, "runs"); CreateDirectoryA(p, 0);
+    GetLocalTime(&s);
+    sprintf(nm, "runs\\%04u-%02u-%02u_%02u-%02u-%02u.txt", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute, s.wSecond);
+    path(p, nm);
+    if ((f = fopen(p, "w"))) {
+        fprintf(f, "FIN 1\n");
+        for (i = 0; i < ncur; i++) fprintf(f, "%u %s\n", cur[i].t, cur[i].name);
+        fclose(f);
+    }
+    strcpy(strrchr(p, '.'), ".trk");
+    if (nrec && (f = fopen(p, "wb"))) { fwrite(rec, sizeof(Smp), nrec, f); fclose(f); }
+}
+
+static void fmt(char *o, unsigned t) {   /* 1/60 s -> h:mm:ss.cc (centiemes) */
+    unsigned s = t / 60, c = (t % 60) * 100 / 60;
+    if (s >= 3600) sprintf(o, "%u:%02u:%02u.%02u", s / 3600, s / 60 % 60, s % 60, c);
+    else sprintf(o, "%u:%02u.%02u", s / 60, s % 60, c);
+}
+
+static const char *door_name(unsigned from, unsigned to) {   /* avance dans la route, sinon nom generique */
+    static char g[24]; int j;
+    for (j = idx; j < nroute && j < idx + LOOKAHEAD; j++)
+        if (route[j].from == from && route[j].to == to) { idx = j + 1; return route[j].name; }
+    sprintf(g, "Room %X%02X", STAGE + 1, from);
+    return g;
+}
+
+static const char *room_name(void) {   /* nom de la salle actuelle : prochaine porte de la route qui en part */
+    static char g[24]; int j;
+    for (j = idx; j < nroute && j < idx + LOOKAHEAD; j++) if (route[j].from == ROOM) return route[j].name;
+    sprintf(g, "Room %X%02X", STAGE + 1, ROOM);
+    return g;
+}
+
+static void add_split(const char *name, unsigned t) {
+    if (ncur >= MAXS) return;
+    cur[ncur].t = t; ascii(cur[ncur].name, name, 24); ncur++;
+}
+
+static int focused(void) {
+    DWORD pid; GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+
+/* police 3x5 : 5 lignes de 3 bits (bit 2 = colonne gauche) */
+static const char *GLYPHS = " 0123456789:.+-/>%()ABCDEFGHIJKLMNOPQRSTUVWXYZ<^_";
+static const unsigned char FONT[][5] = {
+    {0,0,0,0,0}, {7,5,5,5,7}, {2,6,2,2,7}, {7,1,7,4,7}, {7,1,3,1,7}, {5,5,7,1,1}, {7,4,7,1,7}, {7,4,7,5,7},
+    {7,1,1,2,2}, {7,5,7,5,7}, {7,5,7,1,7}, {0,2,0,2,0}, {0,0,0,0,2}, {0,2,7,2,0}, {0,0,7,0,0}, {1,1,2,4,4},
+    {4,2,1,2,4}, {5,1,2,4,5}, {1,2,2,2,1}, {4,2,2,2,4},
+    {2,5,7,5,5}, {6,5,6,5,6}, {3,4,4,4,3}, {6,5,5,5,6}, {7,4,6,4,7}, {7,4,6,4,4}, {3,4,5,5,3}, {5,5,7,5,5},
+    {7,2,2,2,7}, {1,1,1,5,2}, {5,5,6,5,5}, {4,4,4,4,7}, {5,7,7,5,5}, {6,5,5,5,5}, {2,5,5,5,2}, {6,5,6,4,4},
+    {2,5,5,6,3}, {6,5,6,5,5}, {3,4,2,1,6}, {7,2,2,2,2}, {5,5,5,5,7}, {5,5,5,5,2}, {5,5,7,7,5}, {5,5,2,5,5},
+    {5,5,2,2,2}, {7,1,2,4,7},
+    {1,2,4,2,1}, {0,2,5,0,0}, {0,0,5,2,0} };   /* < ^ _ : fleches gauche, haut, bas */
+
+
+/* ---------- dessin : primitives du jeu (en jeu) ou GDI (editeur P) ; couleurs 0xBBGGRR des deux cotes ---------- */
+static unsigned char *g_base;   /* ddraw.dll en memoire (relocalisable) */
+static HDC g_dc; static float g_sx, g_ox, g_oy;   /* editeur : 320x240 -> pixels de la fenetre */
+
+typedef struct { unsigned color; int x, y, w, h; } Rc;
+static Rc q[3000]; static int nq;
+static void rect(unsigned color, int x, int y, int w, int h) {   /* mis en file ; flush() dessine dans l'ordre (dernier = dessus) */
+    if (nq < 3000 && w > 0 && h > 0) { q[nq].color = color; q[nq].x = x; q[nq].y = y; q[nq].w = w; q[nq].h = h; nq++; }
+}
+static void flush(void) {
+    int i;
+    if (g_dc) {
+        for (i = 0; i < nq; i++) {
+            RECT r; HBRUSH br = CreateSolidBrush(q[i].color);
+            r.left = (int)(g_ox + q[i].x * g_sx); r.top = (int)(g_oy + q[i].y * g_sx);
+            r.right = (int)(g_ox + (q[i].x + q[i].w) * g_sx); r.bottom = (int)(g_oy + (q[i].y + q[i].h) * g_sx);
+            FillRect(g_dc, &r, br); DeleteObject(br);
+        }
+    } else {   /* paquets "rectangle" ajoutes a la table d'ordre du jeu, a l'envers */
+        unsigned **pp = (unsigned **)(g_base + 0x4FB11C);
+        void (__cdecl *addprim)(void *, void *) = (void (__cdecl *)(void *, void *))(g_base + 0x36CA);
+        for (i = nq - 1; i >= 0; i--) {
+            unsigned *p = *pp;
+            p[0] = 1; p[1] = 0x60000000 | q[i].color; p[2] = (unsigned)(q[i].y << 16 | (q[i].x & 0xFFFF)); p[3] = (unsigned)(q[i].h << 16 | q[i].w);
+            addprim(*(void **)0xA5FBC0, p);
+            *pp = p + 4;
+        }
+    }
+    nq = 0;
+}
+
+static int text(const char *s, int x, int y, unsigned color, int sc) {   /* renvoie la largeur ; 4 px par caractere a l'echelle 1 */
+    int x0 = x;
+    for (; *s; s++, x += 4 * sc) {
+        const char *g = strchr(GLYPHS, (*s >= 'a' && *s <= 'z') ? *s - 32 : *s);
+        int r, c, w, i = g ? (int)(g - GLYPHS) : 0;
+        for (r = 0; r < 5; r++)
+            for (c = 0; c < 3; c += w) {
+                w = 1;
+                if (!(FONT[i][r] & (4 >> c))) continue;
+                while (c + w < 3 && (FONT[i][r] & (4 >> (c + w)))) w++;   /* un rectangle par trait horizontal */
+                rect(color, x + c * sc, y + r * sc, w * sc, sc);
+            }
+    }
+    return x - x0 - sc;
+}
+
+/* ---------- disposition : position (coin haut-gauche, ecran 320x240) et taille de chaque element ---------- */
+enum { E_VIE, E_BOSS, E_FPS, E_KEYS, E_TIMER, E_ROOM, NE };
+typedef struct { int x, y, s, on; } Pos;   /* ROOM : x = bord droit (texte aligne a droite) */
+static const char *ENAME[NE] = { "HEALTH", "BOSS", "FPS", "KEYS", "TIMER", "ROOM" };
+static const Pos DEF[NE] = { {8, 8, 2, 1}, {100, 230, 1, 1}, {286, 8, 1, 1}, {8, 213, 1, 1}, {262, 231, 1, 1}, {316, 224, 1, 1} };
+static const int SMAX[NE] = { 6, 6, 4, 4, 4, 4 };
+static Pos lay[NE];
+
+static void load_layout(void) {   /* lignes "NOM x y taille [affiche]" */
+    char p[MAX_PATH], line[64]; FILE *f; int i = 0;
+    memcpy(lay, DEF, sizeof lay);
+    path(p, "hud_layout.txt");
+    if ((f = fopen(p, "r"))) {
+        while (i < NE && fgets(line, sizeof line, f)) {
+            Pos q; q.on = 1;
+            if (sscanf(line, "%*s %d %d %d %d", &q.x, &q.y, &q.s, &q.on) >= 3 && q.s >= 1 && q.s <= SMAX[i]) lay[i] = q;
+            i++;
+        }
+        fclose(f);
+    }
+}
+
+static void save_layout(void) {
+    char p[MAX_PATH]; FILE *f; int i;
+    path(p, "hud_layout.txt");
+    if ((f = fopen(p, "w"))) {
+        for (i = 0; i < NE; i++) fprintf(f, "%s %d %d %d %d\n", ENAME[i], lay[i].x, lay[i].y, lay[i].s, lay[i].on);
+        fclose(f);
+    }
+}
+
+/* ---------- elements ; chacun renvoie sa taille (pour le cadre de l'editeur) ---------- */
+static void seg(Pos p, int a, int b, unsigned color) {   /* PV*16 [a,b) -> deux segments de 100 PV separes par un trou */
+    int s, L = 16 * p.s, gap = (p.s + 1) / 2;
+    for (s = 0; s < 2; s++) {
+        int lo = max(a, s * 1600), hi = min(b, s * 1600 + 1600), x0 = p.x + s * (L + gap), x1, x2;
+        if (hi <= lo) continue;
+        x1 = x0 + (lo - s * 1600) * L / 1600; x2 = x0 + (hi - s * 1600) * L / 1600;
+        if (x2 == x1) x2++;
+        rect(color, x1, p.y, x2 - x1, p.s);
+    }
+}
+static void draw_vie(Pos p, int shown, int ghost, unsigned color, int *w, int *h) {
+    seg(p, 0, shown, color); seg(p, shown, ghost, 0xB0B0E0); seg(p, ghost, 3200, 0x202020);
+    *w = 32 * p.s + (p.s + 1) / 2; *h = p.s;
+}
+static void draw_boss(Pos p, int shown, int ghost, unsigned color, int *w, int *h) {   /* pour mille ; 1 px d'epaisseur a la taille 1 */
+    int L = 60 * (p.s + 1), f = L * shown / 1000, g = L * ghost / 1000;
+    if (shown > 0 && f == 0) f = 1;
+    if (g < f) g = f;
+    if (f) rect(color, p.x, p.y, f, p.s);
+    if (g > f) rect(0xB0B0E0, p.x + f, p.y, g - f, p.s);
+    if (g < L) rect(0x202020, p.x + g, p.y, L - g, p.s);
+    *w = L; *h = p.s;
+}
+static void draw_text(Pos p, const char *s, unsigned color, int *w, int *h) { *w = text(s, p.x, p.y, color, p.s); *h = 5 * p.s; }
+static void draw_room(Pos *p, const char *s, int *w, int *h) {   /* aligne a droite sur p->x ; p->x devient le bord gauche */
+    int tw = (int)strlen(s) * 4 * p->s - p->s;
+    p->x -= tw; text(s, p->x, p->y, 0xA0A0A0, p->s); *w = tw; *h = 5 * p->s;
+}
+static void draw_timer(Pos p, const char *tot, unsigned tc, const char *delta, unsigned dc, int *w, int *h) {
+    int x = text(tot, p.x, p.y, tc, p.s);
+    if (delta) x += 4 * p.s + text(delta, p.x + x + 4 * p.s, p.y, dc, p.s);
+    *w = x; *h = 5 * p.s;
+}
+
+static const struct { unsigned char vk; char name[4]; } VKN[] = {
+    {0x25,"<"},{0x26,"^"},{0x27,">"},{0x28,"_"},{0x20,"SPC"},{0x0D,"ENT"},{0xA0,"SHF"},{0xA1,"SHF"},{0xA2,"CTL"},{0xA3,"CTL"},
+    {0x09,"TAB"},{0x1B,"ESC"},{0x10,"SHF"},{0x11,"CTL"},{0x12,"ALT"},{0x08,"BSP"},{0x2E,"DEL"},{0x2D,"INS"},{0x24,"HOM"},{0x23,"END"},
+    {0x21,"PGU"},{0x22,"PGD"} };
+static void key_name(unsigned v, char *nm) {
+    int j; nm[0] = nm[1] = nm[2] = nm[3] = 0;
+    if ((v >= 'A' && v <= 'Z') || (v >= '0' && v <= '9')) nm[0] = (char)v;
+    else if (v >= 0x60 && v <= 0x69) { nm[0] = 'N'; nm[1] = (char)('0' + v - 0x60); }
+    else for (j = 0; j < (int)(sizeof VKN / sizeof VKN[0]); j++) if (VKN[j].vk == v) strcpy(nm, VKN[j].name);
+    if (!nm[0]) {   /* toute autre touche : nom Windows, reduit aux 3 premiers caracteres que la police sait dessiner */
+        char t[32], *c; int n = 0; LONG lp = (LONG)MapVirtualKeyA(v, 0) << 16;
+        if ((v >= 0x21 && v <= 0x2E) || v == 0x6F) lp |= 1 << 24;   /* touches etendues */
+        if (GetKeyNameTextA(lp, t, sizeof t))
+            for (c = t; *c && n < 3; c++) {
+                char u = (*c >= 'a' && *c <= 'z') ? *c - 32 : *c;
+                if (u != ' ' && strchr(GLYPHS, u)) nm[n++] = u;
+            }
+        if (!nm[0]) sprintf(nm, "%02X", v);
+    }
+}
+static int keycap(int x, int y, int w, int s, const char *nm, int down) {   /* touche aux coins arrondis, allumee si enfoncee */
+    int h = 9 * s, tw = (int)strlen(nm) * 4 * s - s;
+    if (w < tw + 4 * s) w = max(tw + 4 * s, h);
+    rect(0x707070, x + 1, y, w - 2, 1); rect(0x707070, x + 1, y + h - 1, w - 2, 1);
+    rect(0x707070, x, y + 1, 1, h - 2); rect(0x707070, x + w - 1, y + 1, 1, h - 2);
+    rect(down ? 0xF0F0F0 : 0x282828, x + 1, y + 1, w - 2, h - 2);
+    text(nm, x + (w - tw) / 2, y + 2 * s, down ? 0x202020 : 0xB0B0B0, s);
+    return w;
+}
+static int draw_keys(Pos p, int demo, int *w, int *h) {   /* touches assignees enfoncees (fleches a place fixe en T, les autres a droite) ; renvoie leur nombre */
+    static const unsigned char AV[4] = {0x25, 0x28, 0x27, 0x26};
+    const unsigned char *kd = g_base + 0x7015BC;
+    int i, j, c = 9 * p.s, gap = max(1, p.s), y1 = p.y + c + gap, x = p.x, n = 0;
+    char nm[4];
+    for (i = 0; i < 4; i++) if (memchr(kd, AV[i], 28)) x = p.x + 3 * (c + gap);   /* place des fleches si au moins une est assignee */
+    for (i = 0; i < 4; i++)
+        if (memchr(kd, AV[i], 28) && (demo || (GetAsyncKeyState(AV[i]) & 0x8000))) {   /* seulement si la fleche est assignee */
+            key_name(AV[i], nm);
+            keycap(i < 3 ? p.x + i * (c + gap) : p.x + c + gap, i < 3 ? y1 : p.y, c, p.s, nm, !demo); n++;
+        }
+    for (i = 0; i < 28; i++) {
+        unsigned v = kd[i];
+        if (!v || (v >= 0x25 && v <= 0x28) || !(demo || (GetAsyncKeyState(v) & 0x8000))) continue;
+        for (j = 0; j < i && kd[j] != v; j++) ;
+        if (j < i) continue;   /* deja affichee */
+        key_name(v, nm);
+        if (nm[0]) { x += keycap(x, y1, v == 0x20 ? 3 * c : 0, p.s, nm, !demo) + gap; n++; }
+    }
+    *w = x - gap - p.x; *h = 2 * c + gap;
+    return n;
+}
+
+/* ---------- barres animees : coup = flash blanc + vie perdue pale qui glisse, soin = remplissage progressif ---------- */
+typedef struct { int shown, ghost, hold, flash; } Anim;
+static void anim_step(Anim *an, int target, int dt, int speed) {
+    if (target < an->shown) { an->ghost = max(an->ghost, an->shown); an->hold = 500; an->flash = 90; an->shown = target; }
+    else if (target > an->shown) an->shown = min(target, an->shown + dt * speed);
+    if (an->hold > 0) an->hold -= dt; else if (an->ghost > an->shown) an->ghost = max(an->shown, an->ghost - dt * speed / 2);
+    if (an->flash > 0) an->flash -= dt;
+    if (an->ghost < an->shown) an->ghost = an->shown;
+}
+static Anim jill, boss; static int bmax; static DWORD b_last;
+static unsigned hp_update(int *dtp) {   /* echelle Jill : PV*16 (200 PV = 3200) */
+    DWORD now = GetTickCount(); int dt = b_last ? (int)min(now - b_last, 100) : 0, hp = HP, c, k;
+    b_last = now; *dtp = dt;
+    if (hp > 200) hp = 200;   /* aussi 65516 sur l'ecran titre */
+    anim_step(&jill, hp * 16, dt, 4);
+    if (jill.flash > 0) return 0xFFFFFF;
+    if (jill.shown > 1600) return 0x50D070;   /* vert */
+    if (jill.shown > 800) return 0x30B0F0;    /* orange : Jill boite */
+    k = (int)(now % 800); k = k < 400 ? k : 800 - k;   /* rouge qui pulse : danger */
+    c = 0x90 + k * 0x6F / 400;
+    return 0x202000 + c;
+}
+
+/* ---------- editeur (touche P) : jeu en pause, apercu sur une fenetre transparente posee sur le jeu ---------- */
+static int key_hit(int vk, DWORD *rep) {   /* appui, puis repetition apres 300 ms */
+    static unsigned char was[256]; int d = (GetAsyncKeyState(vk) & 0x8000) != 0; DWORD now = GetTickCount();
+    if (d && !was[vk]) { was[vk] = 1; if (rep) *rep = now + 300; return 1; }
+    if (!d) { was[vk] = 0; return 0; }
+    if (rep && now >= *rep) { *rep = now + 25; return 1; }
+    return 0;
+}
+
+/* ---------- touches de la version (reassignables dans l'editeur, page HOTKEYS ; hotkeys.txt) ---------- */
+enum { A_HD, A_HUD, A_FPS, A_KEYS, A_TIMER, A_EDIT, A_SMOOTH, A_GL, A_HELP, A_HIST, NA };   /* mode immersif (shadow.c) mis de cote pour l'instant : plus de touche */
+static const char *AID[NA] = { "HD", "HUD", "FPS", "KEYS", "TIMER", "EDIT", "SMOOTH", "GL", "HELP", "HISTORY" };
+static const char *ADESC[NA] = { "HD TEXTURES ON/OFF", "HUD: OFF / DEBUG / HEALTH BARS", "FPS COUNTER", "KEY DISPLAY (PRESSED KEYS)",
+    "TIMER: TAP SHOW/HIDE - HOLD 1S RESET", "HUD EDITOR (GAME PAUSED)", "SMOOTH 60 FPS (NO INPUT LAG)", "GL TOOL: LAUNCHER AT RPD (BEFORE THE RUN)", "THIS HELP", "RUN HISTORY (MAIN MENU)" };
+static const unsigned char ADEF[NA] = { 'U', 'I', 'O', 'Y', 'T', 'P', 'K', 'G', 'H', 'L' };
+static unsigned char hot[NA];
+
+static void load_keys(void) {
+    char p[MAX_PATH], id[16]; FILE *f; int i, v;
+    memcpy(hot, ADEF, sizeof hot);
+    path(p, "hotkeys.txt");
+    if ((f = fopen(p, "r"))) {
+        while (fscanf(f, "%15s %d", id, &v) == 2)
+            for (i = 0; i < NA; i++) if (!strcmp(id, AID[i]) && v >= 0 && v < 256)   /* 0 = aucune touche, garde tel quel */ hot[i] = (unsigned char)v;
+        fclose(f);
+    }
+}
+static void save_keys(void) {
+    char p[MAX_PATH]; FILE *f; int i;
+    path(p, "hotkeys.txt");
+    if ((f = fopen(p, "w"))) { for (i = 0; i < NA; i++) fprintf(f, "%s %d\n", AID[i], hot[i]); fclose(f); }
+}
+static const char *conflict(int vk, int self);
+static void reset_all(void) {   /* D dans l'editeur : toutes les touches et toute la disposition par defaut */
+    int i;
+    for (i = 0; i < NA; i++) hot[i] = 0;
+    for (i = 0; i < NA; i++) hot[i] = conflict(ADEF[i], i) ? 0 : ADEF[i];   /* une touche deja prise par le jeu reste vide */
+    for (i = 0; i < NE; i++) lay[i] = DEF[i];
+    save_keys(); save_layout();
+}
+static const char *conflict(int vk, int self) {   /* NULL si la touche est libre */
+    int i;
+    if (vk == VK_ESCAPE || vk == VK_F9 || vk == VK_TAB || vk == VK_RETURN || vk == VK_LBUTTON || vk == VK_RBUTTON) return "RESERVED KEY";
+    if (memchr(g_base + 0x7015BC, vk, 28)) return "USED BY YOUR GAME CONTROLS";
+    for (i = 0; i < NA; i++) if (i != self && hot[i] == vk) return ADESC[i];
+    return 0;
+}
+/* REbirth n'applique ce choix qu'au lancement : il pose un saut a l'adresse 0x432E00 de l'exe (tirage des objets)
+   vers sa routine GL (ddraw 0x1007B200) ou BestRNG (0x1007B350). On refait exactement la meme chose a la demande. */
+static int gl_apply(int on) {
+    static const unsigned char ORIG[5] = {0x56, 0xE8, 0xFA, 0x5F, 0xFF};
+    unsigned char *p = (unsigned char *)0x432E00, buf[5]; DWORD old;
+    int best = (*(unsigned *)(g_base + 0x400D40) & 0x20000) != 0;
+    if (p[0] != 0xE9 && memcmp(p, ORIG, 5)) return 0;   /* code inattendu : on ne touche a rien */
+    if (on || best) { buf[0] = 0xE9; *(int *)(buf + 1) = (int)(g_base + (on ? 0x7B200 : 0x7B350) - (p + 5)); }
+    else memcpy(buf, ORIG, 5);
+    VirtualProtect(p, 5, PAGE_EXECUTE_READWRITE, &old); memcpy(p, buf, 5); VirtualProtect(p, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), p, 5);
+    *(int *)(g_base + 0x701174) = on;
+    return 1;
+}
+
+/* choix du joueur gardes d'un lancement a l'autre (settings.txt) : HD, 60 FPS, GL */
+static void save_settings(void) {
+    extern int interp_enabled; char p[MAX_PATH]; FILE *f;
+    path(p, "settings.txt");
+    if ((f = fopen(p, "w"))) {
+        fprintf(f, "HD %d\nFPS60 %d\nGL %d\n", !g_base[0x96A00C], interp_enabled, *(int *)(g_base + 0x701174) != 0);
+        fclose(f);
+    }
+}
+static void load_settings(void) {   /* sans fichier : on garde l'etat du lancement (HD pret = allume) */
+    extern int interp_enabled; char p[MAX_PATH], id[16]; FILE *f; int v;
+    path(p, "settings.txt");
+    if (!(f = fopen(p, "r"))) return;
+    while (fscanf(f, "%15s %d", id, &v) == 2) {
+        if (!strcmp(id, "HD")) g_base[0x96A00C] = !v;
+        else if (!strcmp(id, "FPS60")) interp_enabled = v != 0;
+        else if (!strcmp(id, "GL") && (*(int *)(g_base + 0x701174) != 0) != (v != 0)) gl_apply(v != 0);
+    }
+    fclose(f);
+}
+
+static int key_edge(int vk, int *was) {   /* appui (front montant), fenetre du jeu active seulement */
+    int d = focused() && (GetAsyncKeyState(vk) & 0x8000);
+    int r = d && !*was; *was = d; return r;
+}
+
+/* fenetre transparente par-dessus le jeu, jeu en pause (editeur, historique) */
+typedef struct { HWND w; HDC wdc, mdc; HBITMAP bmp; int cw, ch; } Ov;
+static void ov_open(Ov *o, HWND game) {
+    WNDCLASSA wc = {0}; RECT cr; POINT tl = {0, 0};
+    ((void (*)(void))(g_base + 0xC1770))();   /* pause du jeu (comme quand la fenetre perd le focus) : son coupe, IGT arrete */
+    GetClientRect(game, &cr); ClientToScreen(game, &tl); o->cw = cr.right; o->ch = cr.bottom;
+    g_sx = min(o->cw / 320.0f, o->ch / 240.0f); g_ox = (o->cw - 320 * g_sx) / 2; g_oy = (o->ch - 240 * g_sx) / 2;
+    wc.lpfnWndProc = DefWindowProcA; wc.hInstance = GetModuleHandleA(0); wc.lpszClassName = "re3hud_edit";
+    RegisterClassA(&wc);
+    o->w = CreateWindowExA(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                        wc.lpszClassName, "", WS_POPUP, tl.x, tl.y, o->cw, o->ch, game, 0, wc.hInstance, 0);
+    SetLayeredWindowAttributes(o->w, RGB(255, 0, 255), 0, LWA_COLORKEY);   /* magenta = transparent */
+    ShowWindow(o->w, SW_SHOWNOACTIVATE);
+    o->wdc = GetDC(o->w); o->mdc = CreateCompatibleDC(o->wdc); o->bmp = CreateCompatibleBitmap(o->wdc, o->cw, o->ch); SelectObject(o->mdc, o->bmp);
+}
+static int ov_pump(void) {   /* 0 si le jeu se ferme */
+    MSG m;
+    while (PeekMessageA(&m, 0, 0, 0, PM_REMOVE)) {
+        if (m.message == WM_QUIT) { PostQuitMessage((int)m.wParam); return 0; }
+        if (m.message >= WM_KEYFIRST && m.message <= WM_KEYLAST) continue;   /* le jeu ne recoit pas les touches du menu */
+        DispatchMessageA(&m);
+    }
+    return 1;
+}
+static void ov_begin(Ov *o) {
+    RECT all = {0, 0, o->cw, o->ch}; HBRUSH mg = CreateSolidBrush(RGB(255, 0, 255));
+    FillRect(o->mdc, &all, mg); DeleteObject(mg); g_dc = o->mdc;
+}
+static void ov_end(Ov *o) { flush(); g_dc = 0; BitBlt(o->wdc, 0, 0, o->cw, o->ch, o->mdc, 0, 0, SRCCOPY); }
+static void ov_close(Ov *o) {
+    DeleteObject(o->bmp); DeleteDC(o->mdc); ReleaseDC(o->w, o->wdc); DestroyWindow(o->w);
+    ((void (*)(void))(g_base + 0xC1710))();   /* reprise : l'IGT ne compte pas la pause */
+}
+
+/* ---------- historique des runs finies (runs\*.txt + trajets .trk), touche L au menu principal ---------- */
+#define MAXR 300
+typedef struct { char file[32]; unsigned fin; int n; } RunE;
+static int cmp_run(const void *a, const void *b) { return strcmp(((const RunE *)b)->file, ((const RunE *)a)->file); }   /* plus recente en premier */
+static Smp *load_trk(const char *txt, int *n) {   /* trajet d'une run (meme nom, .trk) ; NULL si absent */
+    char p[MAX_PATH], q[64]; FILE *f; long sz; Smp *o = 0;
+    *n = 0; sprintf(q, "runs\\%s", txt); strcpy(strrchr(q, '.'), ".trk"); path(p, q);
+    if (!(f = fopen(p, "rb"))) return 0;
+    fseek(f, 0, SEEK_END); sz = ftell(f); fseek(f, 0, SEEK_SET);
+    if (sz >= (long)sizeof(Smp) && (o = (Smp *)malloc(sz))) *n = (int)fread(o, sizeof(Smp), sz / sizeof(Smp), f);
+    fclose(f);
+    return o;
+}
+static int match_split(const Split *a, int i, const Split *b, int nb) {   /* meme appariement que le timer : meme nom le plus proche, sinon meme numero */
+    int j, k = -1;
+    for (j = max(0, i - LOOKAHEAD); j < nb && j <= i + LOOKAHEAD; j++)
+        if (!strcmp(b[j].name, a[i].name) && (k < 0 || abs(j - i) < abs(k - i))) k = j;
+    return k < 0 ? min(i, nb - 1) : k;
+}
+static int room_seg(const Smp *s, int n, unsigned t0, unsigned t1, int *i0) {   /* echantillons de la salle quittee entre deux splits */
+    int i = 0, c = 0, st, rm;
+    while (i < n && s[i].t <= t0 + 2) i++;
+    if (i >= n) return 0;
+    st = s[i].stage; rm = s[i].room; *i0 = i;
+    while (i + c < n && s[i + c].t <= t1 && s[i + c].stage == st && s[i + c].room == rm) c++;
+    return c;
+}
+static void history(HWND game) {
+    static RunE r[MAXR]; static Split hs[MAXS], ps[MAXS];
+    char p[MAX_PATH], nm[64], a[24], b[24], c[24], ek[4]; WIN32_FIND_DATAA fd; HANDLE h;
+    int nr = 0, i, sel = 0, top = 0, page = 0, nh = 0, np = 0, run = 1, dirty = 1, best = -1, n, cur_run = 0, ssel = 0;
+    Smp *ta = 0, *tb = 0; int na = 0, nb = 0, ia = 0, ib = 0, ca = 0, cb = 0, paused = 0; unsigned a0 = 0, a1 = 0, b0 = 0, b1 = 0, el = 0; DWORD last = 0;
+    DWORD rp[2] = {0};
+    Ov o;
+    path(p, "runs\\*.txt");
+    if ((h = FindFirstFileA(p, &fd)) != INVALID_HANDLE_VALUE) {
+        do if (nr < MAXR && strlen(fd.cFileName) < sizeof r[0].file) {
+            sprintf(nm, "runs\\%s", fd.cFileName);
+            if (read_splits(nm, hs, &n) && n) { strcpy(r[nr].file, fd.cFileName); r[nr].fin = hs[n - 1].t; r[nr].n = n; nr++; }
+        } while (FindNextFileA(h, &fd));
+        FindClose(h);
+    }
+    qsort(r, nr, sizeof *r, cmp_run);
+    for (i = 0; i < nr; i++) if (best < 0 || r[i].fin < r[best].fin) best = i;
+    ov_open(&o, game);
+    key_hit(hot[A_HIST], 0);   /* la touche qui a ouvert le menu ne le referme pas */
+    key_hit(VK_RETURN, 0);
+    while (run && ov_pump()) {
+        if (focused()) {
+            int rows = page == 1 ? nh : nr;
+            if (key_hit(hot[A_HIST], 0) || key_hit(VK_ESCAPE, 0)) run = 0;
+            if (page < 2) {
+                if (key_hit(VK_UP, &rp[0]) && sel > 0) { sel--; dirty = 1; }
+                if (key_hit(VK_DOWN, &rp[1]) && sel < rows - 1) { sel++; dirty = 1; }
+                if (key_hit(VK_PRIOR, 0)) { sel = max(0, sel - 18); dirty = 1; }
+                if (key_hit(VK_NEXT, 0)) { sel = max(0, min(rows - 1, sel + 18)); dirty = 1; }
+            }
+            if (page == 0 && nr && (key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0))) {
+                sprintf(nm, "runs\\%s", r[sel].file); read_splits(nm, hs, &nh);
+                free(ta); ta = load_trk(r[sel].file, &na);
+                free(tb); tb = 0; nb = 0; np = 0;
+                if (best >= 0 && best != sel) { sprintf(nm, "runs\\%s", r[best].file); read_splits(nm, ps, &np); tb = load_trk(r[best].file, &nb); }
+                cur_run = sel; page = 1; sel = 0; top = 0; dirty = 1;
+            } else if (page == 1 && (key_hit(VK_RETURN, 0) | key_hit(VK_RIGHT, 0)) && ta) {   /* rediffusion de la salle */
+                a0 = sel ? hs[sel - 1].t : 0; a1 = hs[sel].t; ca = room_seg(ta, na, a0, a1, &ia);
+                cb = 0;
+                if (tb && np) { int k = match_split(hs, sel, ps, np); b0 = k ? ps[k - 1].t : 0; b1 = ps[k].t; cb = room_seg(tb, nb, b0, b1, &ib); }
+                if (ca) { ssel = sel; page = 2; el = 0; paused = 0; last = GetTickCount(); dirty = 1; }
+            } else if (page == 1 && (key_hit(VK_BACK, 0) | key_hit(VK_LEFT, 0))) { page = 0; sel = cur_run; top = 0; dirty = 1; }
+            else if (page == 2) {
+                if (key_hit(VK_BACK, 0) | key_hit(VK_LEFT, 0)) { page = 1; sel = ssel; dirty = 1; }
+                if (key_hit(VK_SPACE, 0)) paused = !paused;
+                if (key_hit('R', 0)) el = 0;
+            }
+        }
+        if (page == 2) {   /* lecture en temps reel (1/60 s de jeu) */
+            DWORD now = GetTickCount();
+            if (!paused) el += (now - last) * 60 / 1000;
+            last = now; dirty = 1;
+            if (el > max(a1 - a0, cb ? b1 - b0 : 0) + 90) el = 0;   /* en boucle */
+        }
+        if (dirty) {
+            int rows = page == 1 ? nh : nr, vis = 18;
+            if (sel < top) top = sel;
+            if (sel >= top + vis) top = sel - vis + 1;
+            ov_begin(&o);
+            rect(0x101010, 16, 8, 288, 224);
+            key_name(hot[A_HIST], ek);
+            if (page == 0) {
+                sprintf(nm, "RUN HISTORY - %d RUN%s", nr, nr == 1 ? "" : "S");
+                text(nm, 24, 14, 0xFFFFFF, 1);
+                text("DATE", 24, 26, 0x808080, 1); text("TIME", 150, 26, 0x808080, 1); text("SPLITS", 210, 26, 0x808080, 1);
+                if (!nr) text("NO FINISHED RUN YET", 24, 40, 0xA0A0A0, 1);
+            } else {
+                n = cur_run;
+                sprintf(nm, "%.10s %.2s:%.2s  -  ", r[n].file, r[n].file + 11, r[n].file + 14);
+                fmt(a, r[n].fin); strcat(nm, a); if (n == best) strcat(nm, "  PB");
+                text(nm, 24, 14, n == best ? 0x40C8FF : 0xFFFFFF, 1);
+            }
+            if (page == 1) { text("SPLIT", 24, 26, 0x808080, 1); text("TIME", 150, 26, 0x808080, 1); text("SEGMENT", 200, 26, 0x808080, 1); text("VS PB", 256, 26, 0x808080, 1); }
+            if (page == 2) {   /* trajet vu de dessus : run (jaune) et PB (gris), point qui avance avec le temps */
+                int mnx = 1 << 30, mxx = -(1 << 30), mnz = 1 << 30, mxz = -(1 << 30), pass, j, ex, ez;
+                float sc;
+                for (pass = 0; pass < 2; pass++) {
+                    const Smp *s = pass ? tb + ib : ta + ia; int cn = pass ? cb : ca;
+                    for (j = 0; j < cn; j++) { mnx = min(mnx, s[j].x); mxx = max(mxx, s[j].x); mnz = min(mnz, s[j].z); mxz = max(mxz, s[j].z); }
+                }
+                ex = max(1, mxx - mnx); ez = max(1, mxz - mnz);
+                sc = min(260.0f / ex, 160.0f / ez);
+                sprintf(nm, "%s  -  ROOM REPLAY", hs[ssel].name); text(nm, 24, 26, 0xFFFFFF, 1);
+                rect(0x000000, 24, 38, 272, 170);
+                for (pass = 1; pass >= 0; pass--) {
+                    const Smp *s = pass ? tb + ib : ta + ia; int cn = pass ? cb : ca, dot = -1;
+                    unsigned t0 = pass ? b0 : a0, dim = pass ? 0x505050 : 0x206060, lit = pass ? 0xA0A0A0 : 0x00FFFF;
+                    for (j = 0; j < cn; j++) {
+                        int x = 160 + (int)((s[j].x - (mnx + mxx) / 2) * sc), y = 123 - (int)((s[j].z - (mnz + mxz) / 2) * sc);
+                        int done = s[j].t - t0 <= el;
+                        rect(done ? lit : dim, x, y, 1, 1);
+                        if (done) dot = j;
+                    }
+                    if (dot >= 0) {
+                        int x = 160 + (int)((s[dot].x - (mnx + mxx) / 2) * sc), y = 123 - (int)((s[dot].z - (mnz + mxz) / 2) * sc);
+                        rect(pass ? 0xFFFFFF : 0x00FFFF, x - 2, y - 2, 5, 5);
+                    }
+                }
+                fmt(a, min(el, a1 - a0)); sprintf(nm, "RUN %s", a); text(nm, 24, 212, 0x00FFFF, 1);
+                if (cb) { fmt(b, min(el, b1 - b0)); sprintf(nm, "PB %s", b); text(nm, 120, 212, 0xC0C0C0, 1); }
+                else text(tb ? "PB: NOT IN THIS ROOM" : "NO PB PATH TO COMPARE", 120, 212, 0x808080, 1);
+                if (paused) text("PAUSED", 250, 212, 0x8080FF, 1);
+            }
+            for (i = top; page < 2 && i < rows && i < top + vis; i++) {
+                int y = 38 + 10 * (i - top); unsigned col = i == sel ? 0x00FFFF : (i % 2 ? 0xC0C0C0 : 0xFFFFFF);
+                if (i == sel) rect(0x303030, 20, y - 2, 280, 9);
+                if (!page) {
+                    sprintf(nm, "%.10s %.2s:%.2s", r[i].file, r[i].file + 11, r[i].file + 14);
+                    text(nm, 24, y, col, 1); fmt(a, r[i].fin); text(a, 150, y, i == best ? 0x40C8FF : col, 1);
+                    sprintf(b, "%d", r[i].n); text(b, 210, y, col, 1);
+                    if (i == best) text("PB", 240, y, 0x40C8FF, 1);
+                } else {
+                    text(hs[i].name, 24, y, col, 1);
+                    fmt(a, hs[i].t); text(a, 150, y, col, 1);
+                    fmt(b, hs[i].t - (i ? hs[i - 1].t : 0)); text(b, 200, y, col, 1);
+                    if (npb) {
+                        int k = match_split(hs, i, pb, npb), d = (int)hs[i].t - (int)pb[k].t; unsigned ad = (unsigned)abs(d);
+                        sprintf(c, "%c%u.%02u", d < 0 ? '-' : d ? '+' : ' ', ad / 60, ad % 60 * 100 / 60);
+                        text(c, 256, y, d < 0 ? 0x40E040 : d ? 0x4040E8 : 0xC0C0C0, 1);
+                    }
+                }
+            }
+            if (page == 2) sprintf(nm, "SPACE PAUSE  R RESTART  LEFT BACK  %s/ESC CLOSE", ek);
+            else if (page == 1) sprintf(nm, ta ? "ENTER REPLAY ROOM  LEFT BACK  %s/ESC CLOSE" : "UP/DOWN SCROLL  LEFT BACK  %s/ESC CLOSE", ek);
+            else sprintf(nm, "UP/DOWN SELECT  ENTER SPLITS  %s/ESC CLOSE", ek);
+            text(nm, 160 - (int)strlen(nm) * 2, 224, 0xA0A0A0, 1);
+            ov_end(&o);
+            dirty = 0;
+        }
+        Sleep(15);
+    }
+    free(ta); free(tb);
+    ov_close(&o);
+}
+
+static void menu(HWND game) {
+    static const char *HELP1 = "HUD EDITOR - GAME PAUSED";
+    char help2[96], ek[4], msg[48] = ""; int page = 0, hsel = 0, waiting = 0; DWORD msg_until = 0;
+    int sel = 0, dirty = 1, run = 1, i, ww, hh; DWORD rep[4] = {0}, rs = 0; Ov o;
+    ov_open(&o, game);
+    key_hit(hot[A_EDIT], 0);   /* la touche qui a ouvert le menu ne le referme pas */
+    while (run) {
+        if (!ov_pump()) break;
+        if (focused() && waiting) {   /* page HOTKEYS : attend la nouvelle touche (Echap = annuler) */
+            int vk;
+            for (vk = 8; vk < 255; vk++) {
+                if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || !key_hit(vk, 0)) continue;   /* on garde les versions gauche/droite */
+                if (vk == VK_ESCAPE) { waiting = 0; dirty = 1; break; }
+                if (conflict(vk, hsel)) { sprintf(msg, "%.40s", conflict(vk, hsel)); msg_until = GetTickCount() + 2000; dirty = 1; break; }
+                hot[hsel] = (unsigned char)vk; save_keys(); waiting = 0; dirty = 1; break;
+            }
+        } else if (focused() && page == 1) {
+            if (key_hit(hot[A_EDIT], 0) || key_hit(VK_ESCAPE, 0)) run = 0;
+            if (key_hit('B', 0)) { page = 0; dirty = 1; }
+            if (key_hit(VK_UP, &rep[2])) { hsel = (hsel + NA - 1) % NA; dirty = 1; }
+            if (key_hit(VK_DOWN, &rep[3])) { hsel = (hsel + 1) % NA; dirty = 1; }
+            if (key_hit(VK_RETURN, 0)) { waiting = 1; msg[0] = 0; dirty = 1; }
+            if (key_hit('D', 0)) { reset_all(); dirty = 1; }
+            if (key_hit('R', &rs)) { hot[hsel] = ADEF[hsel]; if (conflict(hot[hsel], hsel)) hot[hsel] = 0; save_keys(); dirty = 1; }
+        } else if (focused()) {
+            Pos *p = &lay[sel];
+            if (key_hit(hot[A_EDIT], 0) || key_hit(VK_ESCAPE, 0)) run = 0;
+            if (key_hit('B', 0)) { page = 1; dirty = 1; }
+            if (key_hit(VK_TAB, 0)) { sel = (sel + 1) % NE; dirty = 1; }
+            if (key_hit(VK_LEFT, &rep[0])) { p->x--; dirty = 1; }
+            if (key_hit(VK_RIGHT, &rep[1])) { p->x++; dirty = 1; }
+            if (key_hit(VK_UP, &rep[2])) { p->y--; dirty = 1; }
+            if (key_hit(VK_DOWN, &rep[3])) { p->y++; dirty = 1; }
+            if ((key_hit(VK_ADD, 0) | key_hit(VK_OEM_PLUS, 0) | key_hit(VK_PRIOR, 0)) && p->s < SMAX[sel]) { p->s++; dirty = 1; }
+            if ((key_hit(VK_SUBTRACT, 0) | key_hit(VK_OEM_MINUS, 0) | key_hit('6', 0) | key_hit(VK_NEXT, 0)) && p->s > 1) { p->s--; dirty = 1; }
+            if (key_hit('D', 0)) { reset_all(); dirty = 1; }
+            if (key_hit('R', &rs)) { *p = DEF[sel]; dirty = 1; }
+            if (key_hit('V', 0)) { p->on = !p->on; dirty = 1; }
+            p->x = max(-8, min(p->x, 319)); p->y = max(-8, min(p->y, 239));
+        }
+        if (dirty) {
+            int hw;
+            ov_begin(&o);
+            key_name(hot[A_EDIT], ek);
+            if (page == 0) sprintf(help2, "TAB SELECT  ARROWS MOVE  + - SIZE  V SHOW/HIDE  R RESET  D ALL DEFAULT  B HOTKEYS  %s DONE", ek);
+            else sprintf(help2, "UP/DOWN SELECT  ENTER CHANGE  R DEFAULT  D ALL DEFAULT  B LAYOUT  %s DONE", ek);
+            hw = (int)strlen(help2) * 4;
+            rect(0x101010, 160 - hw / 2 - 4, 4, hw + 8, 22);
+            text(HELP1, 160 - 47, 8, 0xFFFFFF, 1);
+            text(help2, 160 - hw / 2, 18, 0xA0A0A0, 1);
+            if (page == 1) {   /* liste des actions et de leur touche */
+                rect(0x101010, 60, 40, 200, 16 + 12 * NA);
+                for (i = 0; i < NA; i++) {
+                    char nm[4]; int y = 48 + 12 * i, on = i == hsel;
+                    text(ADESC[i], 68, y + 2, on ? 0x00FFFF : 0xC0C0C0, 1);
+                    if (on && waiting) text((GetTickCount() / 400) & 1 ? "PRESS A KEY" : "", 210, y + 2, 0x00FFFF, 1);
+                    else if (hot[i]) { key_name(hot[i], nm); keycap(228, y, 0, 1, nm, on); }
+                    else text("NONE", 228, y + 2, 0x8080FF, 1);
+                }
+                if (msg[0] && GetTickCount() < msg_until) text(msg, 160 - (int)strlen(msg) * 2, 48 + 12 * NA + 6, 0x8080FF, 1);
+            }
+            for (i = 0; i < NE && page == 0; i++) {
+                Pos p = lay[i];
+                if (!p.on && i != sel) continue;   /* masque : visible seulement quand on le selectionne */
+                switch (i) {
+                case E_VIE: draw_vie(p, 150 * 16, 170 * 16, 0x50D070, &ww, &hh); break;
+                case E_BOSS: draw_boss(p, 600, 750, 0x3030E0, &ww, &hh); break;
+                case E_FPS: draw_text(p, "FPS 60", 0xFFFFFF, &ww, &hh); break;
+                case E_KEYS: if (!draw_keys(p, 0, &ww, &hh)) draw_keys(p, 1, &ww, &hh); break;   /* apercu : touches enfoncees, sinon un exemple */
+                case E_TIMER: draw_timer(p, "12:34.56", 0xFFFFFF, "-1.23", 0x40E040, &ww, &hh); break;
+                default: draw_room(&p, "Warehouse Street", &ww, &hh); break;
+                }
+                if (i == sel) {   /* cadre jaune + nom */
+                    unsigned y = 0x00FFFF;
+                    rect(y, p.x - 2, p.y - 2, ww + 4, 1); rect(y, p.x - 2, p.y + hh + 1, ww + 4, 1);
+                    rect(y, p.x - 2, p.y - 2, 1, hh + 4); rect(y, p.x + ww + 1, p.y - 2, 1, hh + 4);
+                    text(p.on ? ENAME[i] : "HIDDEN", p.x, p.y + hh + 4 > 232 ? p.y - 9 : p.y + hh + 4, p.on ? y : 0x8080FF, 1);
+                }
+            }
+            ov_end(&o);
+            dirty = (page == 0 && sel == E_KEYS) || waiting || (msg[0] && GetTickCount() < msg_until + 50);   /* apercu en direct, clignotement */
+        }
+        Sleep(15);
+    }
+    save_layout();
+    ov_close(&o);
+}
+
+/* ---------- menu principal : signature + touches GL / aide (dans la bande noire au-dessus de l'image) ---------- */
+static unsigned fade(unsigned c, int f) {   /* f : 0..256 */
+    return ((c >> 16 & 255) * f >> 8) << 16 | ((c >> 8 & 255) * f >> 8) << 8 | ((c & 255) * f >> 8);
+}
+static void title_screen(DWORD since) {
+    static const char *L1 = "SPEEDRUN VERSION", *L2 = "BY BLUEFEYZ";
+    int i, f = min(256, (int)since * 256 / 400), w1 = (int)strlen(L1) * 4 + 4 + 7, x;
+    char nm[4]; int gl = *(int *)(g_base + 0x701174) != 0;
+    if (U8(0xA449E1) != 0) {   /* ecrans avant la run (difficulte, costume...) : les modes a la place du titre, en haut */
+        extern int interp_enabled, interp_on;
+        static const char *NM[5] = { "HD MODE", "60 FPS", "GL TOOL", "SRT", "TIMER" };
+        int act[5] = { A_HD, A_SMOOTH, A_GL, A_HUD, A_TIMER }, on[5];
+        { extern int hdbg_ready(void); on[0] = hdbg_ready() && !g_base[0x96A00C]; } on[1] = interp_on && interp_enabled; on[2] = gl;
+        on[3] = lay[E_VIE].on; on[4] = lay[E_TIMER].on;
+        for (i = 0; i < 5; i++) {   /* 3 colonnes x 2 lignes, y 3..22 (au-dessus de l'image) */
+            int y = 3 + 10 * (i / 3), xx = 6 + 106 * (i % 3);
+            key_name(hot[act[i]], nm); xx += keycap(xx, y, 0, 1, nm, on[i]) + 3;
+            xx += text(NM[i], xx, y + 2, fade(0xC0C0C0, f), 1) + 4;
+            text(on[i] ? "ON" : "OFF", xx, y + 2, fade(on[i] ? 0x40E040 : 0x8080FF, f), 1);
+        }
+    } else {   /* menu principal : le titre de la version */
+    text(L1, 316 - w1, 4, fade(0xFFFFFF, f), 1);
+    text("V1", 316 - 7, 4, fade(0x40C0FF, f), 1);
+    rect(fade(0x40C0FF, f), 316 - w1, 10, w1, 1);
+    text(L2, 316 - (int)strlen(L2) * 4 + 1, 12, fade(0x808080, f), 1);
+    if (f == 256) {   /* touches : [G] GL ON  [H] INFO, alignees a droite, y 18..26 */
+        x = 316 - 15; text("INFO", x, 20, 0x909090, 1);
+        key_name(hot[A_HELP], nm); x -= 2 + keycap(x - 2 - 9, 18, 0, 1, nm, 0);
+        x -= 8 + 43; text(gl ? "GL TOOL ON" : "GL TOOL OFF", x, 20, gl ? 0x40E040 : 0x909090, 1);
+        key_name(hot[A_GL], nm); keycap(x - 2 - 9, 18, 0, 1, nm, gl);
+        if (hot[A_HIST]) { x -= 2 + 9 + 8 + 28; text("HISTORY", x, 20, 0x909090, 1); key_name(hot[A_HIST], nm); keycap(x - 2 - 9, 18, 0, 1, nm, 0); }
+    }
+    }
+}
+static void help_menu(HWND game) {   /* aide : jeu en pause, sinon la demo du menu principal se lance */
+    Ov o; int i, run = 1; char nm[4];
+    ov_open(&o, game);
+    key_hit(hot[A_HELP], 0);
+    ov_begin(&o);
+    rect(0x101010, 30, 60, 260, 12 + 9 * (NA + 2));
+    for (i = 0; i <= NA; i++) {
+        char line[64];
+        if (i < NA) { key_name(hot[i], nm); sprintf(line, "%-4s%s", hot[i] ? nm : "-", ADESC[i]); }
+        else strcpy(line, "F9  BACK TO MENU - TIMER RESETS");
+        text(line, 38, 66 + 9 * i, i % 2 ? 0xC0C0C0 : 0xFFFFFF, 1);
+    }
+    { char l[48]; key_name(hot[A_HELP], nm); sprintf(l, "%s/ESC CLOSE", nm); text(l, 38, 66 + 9 * (NA + 1), 0x808080, 1); }
+    ov_end(&o);
+    while (run && ov_pump()) {
+        if (focused() && (key_hit(hot[A_HELP], 0) || key_hit(VK_ESCAPE, 0))) run = 0;
+        Sleep(15);
+    }
+    ov_close(&o);
+}
+
+__declspec(dllexport) void __cdecl timer_frame(void *drawfn) {
+    static int menu_state, pdown, kdown, hdown, ed[4], gdown; static DWORD toast, title_t; static const char *tmsg; static unsigned tcol;
+    char a[32], b[32];
+    int i, ww, hh;
+    (void)drawfn;
+    if (!g_base) g_base = (unsigned char *)GetModuleHandleA("ddraw.dll");
+    unsigned st = STATE, total = TOTAL, pos = (STAGE << 8) | ROOM, igt, t;
+    igt = (st & 0x4000) ? total : CURR - SAVE + total;
+    if (!loaded) { loaded = 1; load(); load_layout(); load_keys(); probe(); load_settings(); last_pos = pos; last_total = total; }
+    {   /* ecrans avant la run : T et I choisissent ce qui s'affiche pendant la run (sauve dans hud_layout.txt) */
+        int prerun = OLDRM == 0xFF && OLDCAM == 0xFF && HP == 0 && U8(0xA449E0) == 3 && U8(0xA449E1) != 0;
+        static int pt, pi;
+        if (prerun) {
+            if (key_edge(hot[A_TIMER], &pt)) { lay[E_TIMER].on ^= 1; save_layout(); }
+            if (key_edge(hot[A_HUD], &pi)) { lay[E_VIE].on ^= 1; lay[E_BOSS].on = lay[E_VIE].on; save_layout(); }
+            tdown = 0; ed[1] = 1;   /* la touche ne fait pas aussi son action normale */
+        }
+    }
+
+    if (HP == 65516 || OLDRM == 0xFF || OLDCAM == 0xFF || (focused() && (GetAsyncKeyState(VK_F9) & 0x8000))) {   /* retour au menu (F9) / nouvelle partie : reset auto */
+        running = 0; finished = 0; ncur = 0; idx = 0; offset = 0;
+    }
+    if (!running && !finished && ROOM == 13 && CAM == 11 && (st & 0x8000000)) {        /* depart officiel */
+        running = 1; full_run = 1; visible = 1; offset = 0; ncur = 0; idx = 0; nrec = 0;
+        if (g_base) { *(int *)(g_base + 0x701154) = lay[E_VIE].on || lay[E_BOSS].on ? 2 : 0; g_base[0x96A039] = 1; }   /* SRT selon le choix d'avant la run, touches allumees, FPS laisses tels quels */
+    }
+
+    if (focused() && hot[A_TIMER] && (GetAsyncKeyState(hot[A_TIMER]) & 0x8000)) {
+        if (!tdown) tdown = GetTickCount();
+        else if (tdown != 1 && GetTickCount() - tdown >= 1000) {   /* reset manuel : repart d'ici, hors comparaison */
+            running = 1; finished = 0; full_run = 0; visible = 1; offset = igt; ncur = 0; tdown = 1;
+        }
+    } else if (tdown) {
+        if (tdown != 1) visible = !visible;
+        tdown = 0;
+    }
+
+    t = !running && !finished ? 0 : igt >= offset ? igt - offset : 0;   /* hors run : 0:00.00 */
+    if (running && full_run) rec_add(t);
+    if (running && pos != last_pos) {   /* porte franchie */
+        add_split(door_name(OLDRM, ROOM), t);
+        if (full_run && !pb_fin && ncur > npb) save_pb(0);   /* pas encore de run fini : garder le plus avance */
+    }
+    if (running && ROOM == 14 && OLDRM == 15 && CAM == 2 && (st & 0x4000) && total != last_total) {   /* fin */
+        add_split("FIN", t); running = 0; finished = 1;
+        if (full_run) save_run();
+        if (full_run && (!pb_fin || t < pb[npb - 1].t)) save_pb(1);
+    }
+    last_pos = pos; last_total = total;
+
+    if (key_edge(hot[A_HD], &ed[0])) { extern int hdbg_ready(void);
+        if (!hdbg_ready()) { tmsg = "HD TEXTURES NOT INSTALLED"; tcol = 0x8080FF; }   /* rien a basculer : REbirth n'a pas prepare l'HD au lancement */
+        else { g_base[0x96A00C] ^= 1; if (HP) hdbg_reload(); tmsg = g_base[0x96A00C] ? "HD TEXTURES OFF" : "HD TEXTURES ON"; tcol = g_base[0x96A00C] ? 0x8080FF : 0x40E040; save_settings(); }
+        toast = GetTickCount() + 1500; }                                          /* HD : drapeau lu par patch_f5 */
+    if (key_edge(hot[A_HUD], &ed[1])) { int *m = (int *)(g_base + 0x701154); *m = (*m + 1) % 3; }   /* off / debug / barres */
+    if (key_edge(hot[A_FPS], &ed[2])) g_base[0x96A038] ^= 1;
+    if (key_edge(hot[A_KEYS], &ed[3])) g_base[0x96A039] ^= 1;
+    if (key_edge(hot[A_SMOOTH], &kdown)) { extern int interp_enabled; interp_enabled = !interp_enabled; tmsg = interp_enabled ? "60 FPS ON" : "60 FPS OFF"; tcol = interp_enabled ? 0x40E040 : 0x8080FF; toast = GetTickCount() + 1500; save_settings(); }
+    if (focused() && hot[A_EDIT] && (GetAsyncKeyState(hot[A_EDIT]) & 0x8000)) { if (!pdown) { pdown = 1; menu_state = 1; } } else pdown = 0;
+    if (st & 0x10000) menu_state = 0;   /* scene / video : la pause du jeu y echange les tampons d'image et le figeait -> editeur refuse */
+    if (menu_state == 1) { menu_state = 2; return; }   /* une image sans HUD : c'est elle qui reste figee sous l'editeur */
+    if (menu_state == 2) { menu_state = 0; menu(GetForegroundWindow()); }
+
+    {   /* titre : ancienne salle/camera 0xFF et pas de PV (signal de retour au titre des autosplitters) */
+        int title = OLDRM == 0xFF && OLDCAM == 0xFF && HP == 0 && U8(0xA449E0) == 3;   /* 0 logos, 2 fondu, 3 menu principal */
+        if (key_edge(hot[A_HELP], &hdown) && title && U8(0xA449E1) == 0) { help_menu(GetForegroundWindow()); return; }
+        { static int ldown; if (key_edge(hot[A_HIST], &ldown) && title && U8(0xA449E1) == 0) { history(GetForegroundWindow()); return; } }
+        if (key_edge(hot[A_GL], &gdown) && title) { gl_apply(!*(int *)(g_base + 0x701174)); save_settings(); }   /* GL : seulement avant la run */
+        if (!title) title_t = 0;
+        else { if (!title_t) title_t = GetTickCount(); title_screen(GetTickCount() - title_t); }
+    }
+    if (toast && GetTickCount() < toast) text(tmsg, 160 - (int)strlen(tmsg) * 2, 4, tcol, 1); else toast = 0;
+    if (g_base[0x96A03A]) {   /* mode HUD (touche I) : drapeau pose par ddraw.dll ce frame-ci */
+        int bhp = *(int *)(g_base + 0x96A03C), dt;
+        unsigned col = hp_update(&dt);
+        g_base[0x96A03A] = 0;
+        if (lay[E_VIE].on) draw_vie(lay[E_VIE], jill.shown, jill.ghost, col, &ww, &hh);
+        if (bhp > 0) { if (bhp > bmax) { bmax = bhp; if (!boss.shown) boss.shown = boss.ghost = 0; } }
+        anim_step(&boss, bhp > 0 && bmax ? bhp * 1000 / bmax : 0, dt, 2);
+        if (bhp <= 0 && !boss.ghost) bmax = 0;   /* boss mort : la barre se vide puis disparait */
+        if (bmax && lay[E_BOSS].on) draw_boss(lay[E_BOSS], boss.shown, boss.ghost, boss.flash > 0 ? 0xFFFFFF : 0x3030E0, &ww, &hh);
+    }
+    if (g_base[0x96A038] && lay[E_FPS].on) {   /* images reelles (+ images simulees de Smooth 60, comptees sur 500 ms) */
+        extern unsigned st_mid; static unsigned m0, sim; static DWORD t0;
+        DWORD now = GetTickCount(); unsigned real = *(unsigned *)(g_base + 0x96A008);
+        if (now - t0 >= 500) { sim = (st_mid - m0) * 1000 / max(1, now - t0); m0 = st_mid; t0 = now; }
+        if (sim) sprintf(a, "FPS %u SIM", real + sim); else sprintf(a, "FPS %u", real);
+        draw_text(lay[E_FPS], a, sim ? 0x60E0FF : 0xFFFFFF, &ww, &hh);
+    }
+    if (g_base[0x96A039] && lay[E_KEYS].on) draw_keys(lay[E_KEYS], 0, &ww, &hh);
+    if (!visible) { flush(); return; }
+    if (lay[E_ROOM].on) { Pos rp = lay[E_ROOM]; draw_room(&rp, room_name(), &ww, &hh); }
+    if (!lay[E_TIMER].on) { flush(); return; }
+
+    /* timer : temps total, puis ecart au meilleur run sur le dernier split (vert = en avance) */
+    if (finished && ncur) t = cur[ncur - 1].t;
+    fmt(a, t);
+    i = ncur - 1;
+    if (full_run && i >= 0 && npb) {   /* ecart toujours affiche : meme nom de split le plus proche, sinon meme numero */
+        int j, k = -1, d; unsigned ad;
+        for (j = max(0, i - LOOKAHEAD); j < npb && j <= i + LOOKAHEAD; j++)
+            if (!strcmp(pb[j].name, cur[i].name) && (k < 0 || abs(j - i) < abs(k - i))) k = j;
+        if (k < 0) k = min(i, npb - 1);
+        d = (int)cur[i].t - (int)pb[k].t; ad = (unsigned)abs(d);
+        sprintf(b, "%c%u.%02u", d < 0 ? '-' : '+', ad / 60, ad % 60 * 100 / 60);
+        draw_timer(lay[E_TIMER], a, finished ? 0x40C8FF : 0xFFFFFF, b, d < 0 ? 0x40E040 : 0x4040E8, &ww, &hh);
+    } else draw_timer(lay[E_TIMER], a, finished ? 0x40C8FF : 0xFFFFFF, "-.--", 0x808080, &ww, &hh);
+    flush();
+}
