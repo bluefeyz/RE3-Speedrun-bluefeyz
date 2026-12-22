@@ -7,3 +7,5 @@ version.txt binary
 files/** binary
 manifest.txt binary
 manifest.sig binary
+# Pictures of the README: not needed by the installer.
+docs export-ignore
