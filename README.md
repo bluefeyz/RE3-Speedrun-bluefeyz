@@ -5,7 +5,7 @@
 **A speedrun edition of the original Resident Evil 3 (1999) on PC.**<br>
 Timer, splits, run history, replays, video recording and settings, all inside the game.
 
-[**Download the latest version**](https://github.com/bluefeyz/RE3-Speedrun-bluefeyz/releases/latest) · [Install](#install) · [Keys](#in-game-keys-default-all-can-be-changed-in-the-hotkeys-menu)
+[**Download the latest version**](https://github.com/bluefeyz/RE3-Speedrun-bluefeyz/releases/latest) · [Install](#install) · [Keys](#in-game-keys-default-all-can-be-changed-in-the-hotkeys-menu) · [Buy me a coffee ☕](https://ko-fi.com/bluefeyz)
 
 <img src="docs/title.png" width="640" alt="Main menu with the SPEEDRUN button and its shortcuts">
 
@@ -104,7 +104,9 @@ Copy `ddraw.dll` and `config.ini` back from `_backup_speedrun`, then delete `_hd
 - `tools/make_patch.py`: makes `files/ddraw.patch` from the original and patched `ddraw.dll`
 - To publish a new version: update the files, raise `version.txt`, sign with `tools/sign_release.ps1 <private key>` (the key is never in this repository), push to `main`.
 
-## Feedback
+## Support the project
+
+The mod is free. If it helps your runs and you want to say thanks, you can [buy me a coffee on Ko-fi ☕](https://ko-fi.com/bluefeyz).
 
 Ideas and bugs are welcome in [Issues](https://github.com/bluefeyz/RE3-Speedrun-bluefeyz/issues).
 
